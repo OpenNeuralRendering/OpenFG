@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// InputMvecProcessing (ref/kernels/prev2curr.py input_mvec_processing), point samplers (samp 2), no offsets.
+// Out: mvec (H, W, 2) f32 (resource 0x20), packed depth (H, W) u32 (0x21).
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t depth, mv, omv, odep;
+    int W, H, dW, dH;
+    float dinvx, dinvy, minvx, minvy, mscx, mscy, dscale;
+    int inverted;
+} p;
+
+const float BIAS = -1.1920929e-07;
+
+float rect_b(float c, float b, float s, float i) {
+    float p0 = pfma(i, pfma(c, s, b), BIAS);
+    float lo = mul_dir32(b + 0.5, i, true);
+    precise float bs = b + s;
+    precise float bh = bs + -0.5;
+    float hi = mul_dir32(bh, i, false);
+    float p1 = p0 >= hi ? hi : p0;
+    return p1 <= lo ? lo : p1;
+}
+// lin(d) = frcp(tl(d)) * dscale; only its order is used: lin_lt(a, b) = lin < lin of two tl values, with the
+// divisions only when a and b are within ~8 ulps (frcp is monotone: a <= b gives 1/a >= 1/b after rounding; a more
+// than ~8 ulps above b keeps 1/a below 1/b after rounding; dscale = 1 and 1/a normal for that shortcut)
+float tl(float d) {
+    precise float t = p.inverted != 0 ? d : 1.0 - d;
+    return max(t, 1e-7);
+}
+bool lin_lt(float a, float b) {
+    if (p.dscale == 1.0 && a < 1e30 && b < 1e30) {
+        if (a <= b) return false;
+        precise float bk = b * 1.000001;
+        if (a > bk) return true;
+    }
+    precise float ra = frcp(a) * p.dscale, rb = frcp(b) * p.dscale;
+    return ra < rb;
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    float fW = float(p.dW), fH = float(p.dH);
+    float du = frcp(fW), dv = frcp(fH);
+    Img dep = Img(p.depth, p.dW, p.dH, 1);
+    precise float um = uv.x - du, up = uv.x + du, vm = uv.y - dv, vp = uv.y + dv;
+    float xs0 = rect_b(um, 0.0, fW, p.dinvx), xs1 = rect_b(uv.x, 0.0, fW, p.dinvx), xs2 = rect_b(up, 0.0, fW, p.dinvx);
+    float ys0 = rect_b(vm, 0.0, fH, p.dinvy), ys1 = rect_b(uv.y, 0.0, fH, p.dinvy), ys2 = rect_b(vp, 0.0, fH, p.dinvy);
+    float tl_ = sample_fast(dep, xs0, ys0, 1).x, tr = sample_fast(dep, xs2, ys0, 1).x;
+    float bl = sample_fast(dep, xs0, ys2, 1).x, br = sample_fast(dep, xs2, ys2, 1).x;
+    float c = sample_fast(dep, xs1, ys1, 1).x;
+    // tl() of each tap once; the running best as its tl (lin of it is the old Lb)
+    float Ttl = tl(tl_), Ttr = tl(tr), Tbl = tl(bl), Tbr = tl(br), Tc = tl(c);
+    bool p1 = !lin_lt(Ttl, Tc);
+    float best = p1 ? c : tl_, Tb = p1 ? Tc : Ttl;
+    float ox = p1 ? 0.0 : -du, oy = p1 ? 0.0 : -dv;
+    bool p21 = !lin_lt(Ttr, Tb);
+    ox = p21 ? ox : du; oy = p21 ? oy : -dv; best = p21 ? best : tr; Tb = p21 ? Tb : Ttr;
+    bool p25 = !lin_lt(Tbl, Tb);
+    ox = p25 ? ox : -du; oy = p25 ? oy : dv; best = p25 ? best : bl; Tb = p25 ? Tb : Tbl;
+    bool p28 = !lin_lt(Tbr, Tb);
+    ox = p28 ? ox : du; oy = p28 ? oy : dv; best = p28 ? best : br;
+
+    uint bits = floatBitsToUint(sat(best));
+    bool p29 = (bits & 0x20000000u) == 0u;
+    bool p32 = ox == 0.0 && oy == 0.0;
+    uint r28 = p29 ? 0x3FFFFFFEu : 0x3FFFFFFFu;
+    uint r29 = p32 ? 0x1FFFFFFFu : r28;
+    uint r31 = p32 ? 0x80000000u : 0x40000000u;
+    uint r32 = p29 ? 1u : 0x40000000u;
+    uint r33 = (p32 != p29) ? r31 : 0u;
+    uint r34 = oy > 0.0 ? 0x80000000u : 0u;
+    uint r35 = ox > 0.0 ? r32 : 0u;
+    UBuf(p.odep).v[y * p.W + x] = r33 | r34 | r35 | (r29 & bits);
+
+    precise float uo = uv.x + ox, vo = uv.y + oy;
+    float cu = rect_b(uo, 0.0, fW, p.minvx), cv = rect_b(vo, 0.0, fH, p.minvy);
+    vec4 m = sample_fast(Img(p.mv, p.dW, p.dH, 2), cu, cv, 1);
+    precise float mx = m.x * p.mscx, my = m.y * p.mscy;
+    FBuf(p.omv).v[2 * (y * p.W + x)] = mx;
+    FBuf(p.omv).v[2 * (y * p.W + x) + 1] = my;
+}

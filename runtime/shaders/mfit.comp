@@ -1,0 +1,63 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ClipToPrevClip estimated from depth + MVs when the host gives no matrices (FG Input = Upscaler / FSR FG).
+// Every step-th render pixel: clip c = (x_ndc, y_ndc, depth, 1); c . M (row vectors) must land on the pixel moved by
+// its MV. Unknowns: columns 0, 1 of M and M[0..2][3], with M[3][3] = 1 (11; the z column only moves depth: identity).
+// mode 0 / 2: weighted normal equations (66 + 11 sums) per workgroup into part (mode 2 weighs each pixel by
+// 1 / (1 + (residual / sig)^2) with the M of the previous solve: moving objects out); msolve solves them.
+#include "fg_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t depth, mv, part, m;   // depth f32 (rh, rw); MVs f32 (rh, rw, 2) * (sx, sy) = UV offset, current -> previous
+    int rw, rh, step, mode, nslots;
+    float sx, sy, sig;
+} p;
+
+const int NU = 11, NS = 77;   // unknowns; 66 upper-triangle sums + 11 right-hand sides
+shared vec4 red[8][20];   // one row of the 77 (+ 3 unused) sums per subgroup (256 lanes = 4 x 64 or 8 x 32)
+
+void main() {
+    float acc[80];   // as 20 vec4s in the reduction
+    [[unroll]] for (int k = 0; k < 80; ++k) acc[k] = 0.0;
+    float Mw[16];
+    if (p.mode == 2) [[unroll]] for (int k = 0; k < 16; ++k) Mw[k] = FBuf(p.m).v[k];
+    const int gw = (p.rw + p.step - 1) / p.step, gh = (p.rh + p.step - 1) / p.step, n = gw * gh;
+    const int stride = int(gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    for (int i = int(gl_GlobalInvocationID.x); i < n; i += stride) {
+        int x = (i % gw) * p.step, y = (i / gw) * p.step, li = y * p.rw + x;
+        float d = FBuf(p.depth).v[li];
+        vec2 m = vec2(FBuf(p.mv).v[2 * li], FBuf(p.mv).v[2 * li + 1]) * vec2(p.sx, p.sy);
+        if (!(isfin(d) && isfin(m.x) && isfin(m.y))) continue;
+        float u = (float(x) + 0.5) / float(p.rw), v = (float(y) + 0.5) / float(p.rh);
+        vec4 c = vec4(2.0 * u - 1.0, 1.0 - 2.0 * v, d, 1.0);
+        float px = 2.0 * (u + m.x) - 1.0, py = 1.0 - 2.0 * (v + m.y);
+        float w = 1.0;
+        if (p.mode == 2) {
+            vec4 q = vec4(dot(c, vec4(Mw[0], Mw[4], Mw[8], Mw[12])), dot(c, vec4(Mw[1], Mw[5], Mw[9], Mw[13])), 0.0,
+                          dot(c, vec4(Mw[3], Mw[7], Mw[11], Mw[15])));
+            float e = length(vec2(q.x / q.w - px, q.y / q.w - py)) / p.sig;
+            w = isfin(e) ? 1.0 / (1.0 + e * e) : 0.0;
+        }
+        float ax[NU] = float[NU](c.x, c.y, c.z, c.w, 0.0, 0.0, 0.0, 0.0, -px * c.x, -px * c.y, -px * c.z);
+        float ay[NU] = float[NU](0.0, 0.0, 0.0, 0.0, c.x, c.y, c.z, c.w, -py * c.x, -py * c.y, -py * c.z);
+        int k = 0;
+        [[unroll]] for (int a = 0; a < NU; ++a)
+            [[unroll]] for (int b = a; b < NU; ++b) acc[k++] += w * (ax[a] * ax[b] + ay[a] * ay[b]);
+        [[unroll]] for (int a = 0; a < NU; ++a) acc[66 + a] += w * (ax[a] * px + ay[a] * py);
+    }
+    // one slot per workgroup: subgroup sums, then the subgroups' rows in order
+    // written out: the driver unrolls a loop here only partly, and acc then lives in scratch
+#define RED(q) { vec4 t = subgroupAdd(vec4(acc[4 * q], acc[4 * q + 1], acc[4 * q + 2], acc[4 * q + 3])); if (subgroupElect()) red[gl_SubgroupID][q] = t; }
+    RED(0) RED(1) RED(2) RED(3) RED(4) RED(5) RED(6) RED(7) RED(8) RED(9)
+    RED(10) RED(11) RED(12) RED(13) RED(14) RED(15) RED(16) RED(17) RED(18) RED(19)
+    barrier();
+    for (uint k = gl_LocalInvocationID.x; k < uint(NS); k += 256u) {
+        float t = red[0][k >> 2u][k & 3u];
+        for (uint g = 1u; g < gl_NumSubgroups; ++g) t += red[g][k >> 2u][k & 3u];
+        FBuf(p.part).v[gl_WorkGroupID.x * uint(NS) + k] = t;
+    }
+}

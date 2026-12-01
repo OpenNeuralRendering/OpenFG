@@ -1,0 +1,246 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// BlendCandidatesFGLite (ref/kernels/blend.py blend_candidates_fglite), refine = 1, ui = 0, bilinear (samp 0),
+// low0 / low1 full-size sub-rectangles at (0, 0). Out: generated frame (H, W, 4), qun8, alpha 1.
+#define LDV_FAST
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t c0, c1, mvp, mvc, wts, low0, low1, o;
+    int W, H, mW, mH;
+    float t, invW, invH;
+    int refine;     // bit 0: refine; bit 1: f32 out without qun8 (10-bit / HDR outputs)
+    uint64_t dbg;   // optional: 16 floats per pixel (aw4, bw4, aw, bw refined, weights)
+    uint64_t o8;    // != 0: the frame as RGBA8 (k of qun8 = k / 255) here instead of f32 in o
+    int stc;        // c0, c1, low0, low1: 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
+    // optional (hmv != 0, off by default): where the game's full-size MVs warp f-1 and f onto the same colour (mean
+    // |difference| < hthr, both inside, no UI) the output is that warp blended by t instead of the DLSS-FG blend
+    uint64_t hmv;   // the game's MVs, f32 (hrh, hrw, 2), current -> previous, * (hsx, hsy) = UV offset
+    int hrw, hrh;
+    float hsx, hsy, hthr;
+    // optional UI recomposition (0 off): the state holds the HUD-less of both frames as c0 / c1 (the DL1Net saw it, no
+    // UI force) and their backbuffers as low0 / low1, so the whole chain warps and blends the HUD-less; then the UI of
+    // one real frame goes over it where its backbuffer and HUD-less differ. Bits 0-1: 1 = the nearer real frame's UI,
+    // 2 = always f's; bit 2: low0 / low1 .w hold the UI texture's alpha (how much of the scene the UI covers; without
+    // it, bb - HUD-less is added)
+    int uirc;
+    // optional (cthr > 0, off by default): where the two moved candidates agree (mean |difference| < cthr, no UI) the
+    // output is them blended by t alone; the DLSS-FG weights pull the unmoved frames back in there (blur / ghosts).
+    // With it, where one moved sample falls outside the frame the output is the other one alone
+    float cthr;
+    // optional (0 off; needs cthr > 0): where the candidates agree, the nearer one re-sampled by Catmull-Rom (12 taps, f16,
+    // kept inside the 2x2 around the sample, flat 2x2 skipped) adds its detail: sharper generated frames, ~+0.02 ms at 1080p
+    int cubic;
+    // optional (0 off): the candidate blend above only where the DLSS-FG weights also take both moved frames (min
+    // weight >= cgate). Reflections and other content the MVs do not move: the moved frames agree pixel by pixel but
+    // show it twice, a few pixels apart, and the weights there pull the unmoved frames back in (docs/REFLEXO.md)
+    float cgate;
+    float cpick;
+} p;
+
+int mv_index(float u, int W) {
+    precise float q = pfma(u, float(W), -0.5);
+    precise float r = q + -1.1920929e-07;
+    return int(roundEven(r));
+}
+vec3 unpack_mv(uint64_t buf, int ix, int iy) {
+    int lin = clamp(iy * p.mW + ix, 0, p.mW * p.mH - 1);
+    uint64_t w = uint64_t(AT(I64Buf, buf, lin, 3));
+    if (w == 0x7FFFFFFF7FFFFFFFul) return vec3(0);
+    return vec3(h2f(uint((w >> 16) & 0xFFFFul)), h2f(uint(w & 0xFFFFul)), 1.0);
+}
+f16vec4 ldh(Img t, int x, int y) { uvec2 h = AT(H4Buf, t.a, uint(y) * uint(t.w) + uint(x), 3); return f16vec4(unpackFloat2x16(h.x), unpackFloat2x16(h.y)); }
+// Catmull-Rom without the 4 corner taps (weights renormalised), clamped to the 2x2 of the bilinear (no ringing), in f16.
+// Where the 2x2 spans less than 0.032 the bilinear fb (the difference is below that span): flat areas skip the 8 outer taps
+vec3 cubic12(Img t, float u, float v, vec3 fb) {
+    float px = u * float(t.w) - 0.5, py = v * float(t.h) - 0.5;
+    float fx = floor(px), fy = floor(py);
+    float16_t a = float16_t(px - fx), b = float16_t(py - fy);
+    int xa = int(fx), ya = int(fy);
+    int x0 = clamp(xa - 1, 0, t.w - 1), x1 = clamp(xa, 0, t.w - 1), x2 = clamp(xa + 1, 0, t.w - 1), x3 = clamp(xa + 2, 0, t.w - 1);
+    int y0 = clamp(ya - 1, 0, t.h - 1), y1 = clamp(ya, 0, t.h - 1), y2 = clamp(ya + 1, 0, t.h - 1), y3 = clamp(ya + 2, 0, t.h - 1);
+    f16vec3 c11 = ldh(t, x1, y1).rgb, c21 = ldh(t, x2, y1).rgb, c12 = ldh(t, x1, y2).rgb, c22 = ldh(t, x2, y2).rgb;
+    f16vec3 lo = min(min(c11, c21), min(c12, c22)), hi = max(max(c11, c21), max(c12, c22));
+    f16vec3 rg = hi - lo;
+    if (max(max(rg.x, rg.y), rg.z) < float16_t(0.032)) return fb;
+    const float16_t h5 = float16_t(0.5), h1 = float16_t(1.0), h15 = float16_t(1.5), h2 = float16_t(2.0), h25 = float16_t(2.5);
+    f16vec4 wx = f16vec4(((-h5 * a + h1) * a - h5) * a, (h15 * a - h25) * a * a + h1, ((-h15 * a + h2) * a + h5) * a, (h5 * a - h5) * a * a);
+    f16vec4 wy = f16vec4(((-h5 * b + h1) * b - h5) * b, (h15 * b - h25) * b * b + h1, ((-h15 * b + h2) * b + h5) * b, (h5 * b - h5) * b * b);
+    f16vec3 c10 = ldh(t, x1, y0).rgb, c20 = ldh(t, x2, y0).rgb, c01 = ldh(t, x0, y1).rgb, c31 = ldh(t, x3, y1).rgb;
+    f16vec3 c02 = ldh(t, x0, y2).rgb, c32 = ldh(t, x3, y2).rgb, c13 = ldh(t, x1, y3).rgb, c23 = ldh(t, x2, y3).rgb;
+    f16vec3 r = wy.x * (wx.y * c10 + wx.z * c20) + wy.y * (wx.x * c01 + wx.y * c11 + wx.z * c21 + wx.w * c31)
+              + wy.z * (wx.x * c02 + wx.y * c12 + wx.z * c22 + wx.w * c32) + wy.w * (wx.y * c13 + wx.z * c23);
+    r /= h1 - (wx.x + wx.w) * (wy.x + wy.w);
+    return vec3(clamp(r, lo, hi));
+}
+float g_dbg[2];
+vec4 g_rb;   // rect bounds (lo, hi) for u and v
+bool fin3(vec4 c) { return isfin(c.x) && isfin(c.y) && isfin(c.z); }
+bool fin3(vec3 c) { return isfin(c.x) && isfin(c.y) && isfin(c.z); }
+bool uv_inside(float u, float v) {
+    if (p.W < 2 || p.H < 2) return false;
+    bool ok = isfin(u) && isfin(v);
+    float px = pfma(u, float(p.W), -0.5), py = pfma(v, float(p.H), -0.5);
+    return ok && px >= 0.0 && py >= 0.0 && px < float(p.W - 1) && py < float(p.H - 1);
+}
+vec3 refine(vec3 warp, float alpha, float uw, float vw, float u, float v, vec4 base_c, vec4 other_c, bool valid_mv,
+            Img low) {
+    precise float am = alpha - 0.5;
+    // am <= 0 gives a = 0 and s = +0 (NaN stays NaN), so ok below is false: out before the rest (the warp rarely
+    // lands on UI; the exact division only then)
+    if (!(am > 0.0)) { g_dbg[0] = isnan(am) ? am : 0.0; g_dbg[1] = 0.0; return warp; }
+    float a0 = fdiv(am, 0.45);
+    float a = a0 >= 1.0 ? 1.0 : a0;
+    precise float s = (a * a) * (3.0 - (a + a));
+    precise float dx = (uw - u) * float(p.W), dy = (vw - v) * float(p.H);
+    precise float dy2 = dy * dy;
+    float d2 = pfma(dx, dx, dy2);
+    bool ok = valid_mv && fin3(warp) && uv_inside(uw, vw) && uv_inside(u, v) && s > 0.0 && !(d2 < 4.0) &&
+              fin3(base_c) && fin3(other_c) && base_c.w == 0.0 && other_c.w == 0.0;
+    if (!ok) { g_dbg[0] = s; g_dbg[1] = 0.0; return warp; }   // the low samples below cannot make ok true
+    float c1u = rect1_lohi(uw, float(p.W), p.invW, g_rb.x, g_rb.y), c1v = rect1_lohi(vw, float(p.H), p.invH, g_rb.z, g_rb.w);
+    float c0u = rect1_lohi(u, float(p.W), p.invW, g_rb.x, g_rb.y), c0v = rect1_lohi(v, float(p.H), p.invH, g_rb.z, g_rb.w);
+    vec4 g1 = sample_fast(low, c1u, c1v, 0), g0 = sample_fast(low, c0u, c0v, 0);
+    vec3 det;
+    [[unroll]] for (int c = 0; c < 3; ++c) { precise float q = base_c[c] - g0[c]; det[c] = q; }
+    ok = ok && fin3(g1) && fin3(g0) && fin3(det);
+    ok = ok && !(max(max(abs(det.x), abs(det.y)), abs(det.z)) > 0.15);
+    g_dbg[0] = s; g_dbg[1] = ok ? 1.0 : 0.0;
+    if (!ok) return warp;
+    vec3 r;
+    [[unroll]] for (int c = 0; c < 3; ++c) {
+        precise float n = g1[c] + det[c];
+        float nw = sat(n);
+        precise float d = nw - warp[c];
+        r[c] = pfma(s, d, warp[c]);
+    }
+    return r;
+}
+// cgate: the weights take both moved frames here or somewhere in the 5x5 around (half size). A reflection is an area the
+// weights turn down as a whole; edges and disocclusions where they also do are thin and keep the candidate blend
+bool takes_moved(vec4 wt, int x, int y) {
+    if (!(min(wt.x, wt.y) < p.cgate)) return true;
+    int cx = x >> 1, cy = y >> 1;
+    for (int j = -2; j <= 2; j += 2)
+        for (int i = -2; i <= 2; i += 2) {
+            uint o = 2u * uint(clamp(cy + j, 0, p.mH - 1) * p.mW + clamp(cx + i, 0, p.mW - 1));
+            if (min(AT(FBuf, p.wts, o, 2), AT(FBuf, p.wts, o + 1u, 2)) >= p.cgate) return true;
+        }
+    return false;
+}
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    vec2 uv = pixel_uv(x, y, p.W, p.H, p.invW, p.invH);
+    float u = uv.x, v = uv.y;
+    int ix = mv_index(u, p.mW), iy = mv_index(v, p.mH);
+    vec3 P_ = unpack_mv(p.mvp, ix, iy), C_ = unpack_mv(p.mvc, ix, iy);
+    // UI recomposition: c0 / c1 are the HUD-less, no UI to keep out of the paths below (their .w mask read as 0)
+    bool rc = p.uirc != 0;
+    Img c0 = Img(p.c0, p.W, p.H, -3), c1 = Img(p.c1, p.W, p.H, -3);
+    vec4 a0 = ldv(c0, x, y), b0 = ldv(c1, x, y);
+    if (rc) a0.w = 0.0, b0.w = 0.0;
+    g_rb = vec4(rect_bounds(float(p.W), p.invW), rect_bounds(float(p.H), p.invH));
+    precise float ua = u + C_.x, va = v + C_.y, ub = u + P_.x, vb = v + P_.y;
+    vec4 aw4 = sample_fast(c0, ua, va, 0), bw4 = sample_fast(c1, ub, vb, 0);
+    if (rc) aw4.w = 0.0, bw4.w = 0.0;
+    vec3 aw = aw4.rgb, bw = bw4.rgb;
+    if ((p.refine & 1) != 0 && !rc) {   // refine takes the UI out of the moved backbuffer: nothing to take out of the HUD-less
+        aw = refine(aw, aw4.w, ua, va, u, v, a0, b0, C_.z != 0.0 && fin3(aw4), Img(p.low0, p.W, p.H, -3));
+        bw = refine(bw, bw4.w, ub, vb, u, v, b0, a0, P_.z != 0.0 && fin3(bw4), Img(p.low1, p.W, p.H, -3));
+    }
+    float fc = C_.z != 0.0 ? 0.0 : 1.0, fp = P_.z != 0.0 ? 0.0 : 1.0;
+    vec3 aw2, bw2;
+    [[unroll]] for (int c = 0; c < 3; ++c) {
+        precise float da = bw[c] - aw[c], db = aw[c] - bw[c];
+        aw2[c] = pfma(fc, da, aw[c]);
+        bw2[c] = pfma(fp, db, bw[c]);
+    }
+    // the weights at half size: at a full pixel's centre the tap and 8-bit weights are (x + 1) / 2 - 1 and 3/4 (x even)
+    // or 1/4 (x odd) when W = 2 mW (the same as coord8 of u; checked for every W, x: tools/check_wts_coords.py)
+    Img wi = Img(p.wts, p.mW, p.mH, 2);
+    vec4 wt = p.W == 2 * p.mW && p.H == 2 * p.mH
+                  ? bilin_at(wi, ((x + 1) >> 1) - 1, ((y + 1) >> 1) - 1, (x & 1) != 0 ? 0.25 : 0.75, (y & 1) != 0 ? 0.25 : 0.75)
+                  : sample_fast(wi, u, v, 0);
+    if (p.dbg != 0ul) {
+        uint b = uint(16 * (y * p.W + x));
+        float d[16] = float[16](aw4.x, aw4.y, aw4.z, aw4.w, bw4.x, bw4.y, bw4.z, bw4.w, aw.x, aw.y, aw.z, bw.x, bw.y, bw.z,
+                                g_dbg[0], g_dbg[1]);
+        for (int i = 0; i < 16; ++i) FBuf(p.dbg).v[b + uint(i)] = d[i];
+    }
+    vec4 o = vec4(1.0);
+    vec3 P3, Q3;
+    [[unroll]] for (int c = 0; c < 3; ++c) {
+        precise float da = aw2[c] - a0[c], db = bw2[c] - b0[c];
+        float P0 = pfma(wt.x, da, a0[c]);
+        float Q0 = pfma(wt.y, db, b0[c]);
+        P3[c] = P0, Q3[c] = Q0;
+        precise float dq = Q0 - P0;
+        o[c] = pfma(p.t, dq, P0);
+    }
+    // cpick (0 off): where the weights take both moved frames and these still differ (content the MVs do not move: a
+    // mirror), the nearer real frame's side instead of the blend by t: one copy that keeps the real frames' pace
+    if (p.cpick > 0.0 && C_.z != 0.0 && P_.z != 0.0 && a0.w == 0.0 && b0.w == 0.0) {
+        vec3 dg = abs(aw2 - bw2);
+        float s = clamp(((dg.x + dg.y + dg.z) * (1.0 / 3.0) - p.cpick) / p.cpick, 0.0, 1.0) * clamp(2.0 * min(wt.x, wt.y) - 1.0, 0.0, 1.0);
+        if (s > 0.0) o.rgb = mix(P3, Q3, mix(p.t, p.t < 0.5 ? 0.0 : 1.0, s));
+    }
+    bool cand = false;
+    if (p.cthr > 0.0 && a0.w == 0.0 && b0.w == 0.0) {
+        vec3 dg = abs(aw2 - bw2);
+        // fast motion (moved more than H / 64 px in all): the moved frames must also agree better than the unmoved
+        // ones. A shadow or a reflection that stays put on the screen over a fast road agrees with itself unmoved; moved
+        // by the road's MVs it lands on dark asphalt that still "agrees" and gets drawn twice (docs/SHARPWARP.md)
+        bool still = false;
+        if (length(C_.xy * vec2(p.W, p.H)) + length(P_.xy * vec2(p.W, p.H)) >= float(p.H) * (1.0 / 64.0)) {
+            vec3 ds = abs(a0.rgb - b0.rgb);
+            still = (dg.x + dg.y + dg.z) > (ds.x + ds.y + ds.z);
+        }
+        if ((dg.x + dg.y + dg.z) < 3.0 * p.cthr && !still && takes_moved(wt, x, y)) {
+            cand = true;
+            // only the nearer real frame's candidate re-sampled (half the taps); its added detail goes on both
+            if (p.cubic != 0 && C_.z != 0.0 && P_.z != 0.0 && aw4.w == 0.0 && bw4.w == 0.0) {
+                vec3 cn = p.t < 0.5 ? cubic12(c0, ua, va, aw2) - aw2 : cubic12(c1, ub, vb, bw2) - bw2;
+                o.rgb = clamp(mix(aw2 + cn, bw2 + cn, p.t), 0.0, 1.0);
+            } else o.rgb = mix(aw2, bw2, p.t);
+        }
+        // a moved sample outside the frame (content leaving / entering at the edges): the other side alone
+        if (C_.z != 0.0 && P_.z != 0.0) {
+            bool ia = uv_inside(ua, va), ib = uv_inside(ub, vb);
+            if (ia != ib) o.rgb = ia ? aw2 : bw2;
+        }
+    }
+    if (p.hmv != 0ul && !cand && a0.w == 0.0 && b0.w == 0.0) {
+        int mx = min(x * p.hrw / p.W, p.hrw - 1), my = min(y * p.hrh / p.H, p.hrh - 1);
+        int mi = 2 * (my * p.hrw + mx);
+        vec2 m = vec2(FBuf(p.hmv).v[mi], FBuf(p.hmv).v[mi + 1]) * vec2(p.hsx, p.hsy);
+        vec2 qa = uv + p.t * m, qb = uv - (1.0 - p.t) * m;
+        if (isfin(m.x) && isfin(m.y) && uv_inside(qa.x, qa.y) && uv_inside(qb.x, qb.y)) {
+            vec4 sa = sample_fast(c0, qa.x, qa.y, 0), sb = sample_fast(c1, qb.x, qb.y, 0);
+            vec3 d = abs(sa.rgb - sb.rgb);
+            if ((rc || (sa.w == 0.0 && sb.w == 0.0)) && fin3(sa) && fin3(sb) && (d.x + d.y + d.z) < 3.0 * p.hthr)
+                o.rgb = mix(sa.rgb, sb.rgb, p.t);
+        }
+    }
+    if (rc) {
+        vec4 B0 = ldv(Img(p.low0, p.W, p.H, -3), x, y), B1 = ldv(Img(p.low1, p.W, p.H, -3), x, y);
+        // where the real frame's backbuffer differs from its HUD-less: that frame's UI over the generated scene,
+        // bb + (1 - alpha) (scene - HUD-less) (alpha 1: the UI as shown; 0: added as bb - HUD-less)
+        bool cur = (p.uirc & 3) == 2 || p.t >= 0.5;
+        vec3 bbn = cur ? B1.rgb : B0.rgb, hln = cur ? b0.rgb : a0.rgb;
+        vec3 d = abs(bbn - hln);
+        float dm = max(max(d.x, d.y), d.z);
+        if (dm > 0.002) {
+            // without a UI texture: a large difference is taken as opaque UI (the DLL's UI test is > 0.07), a small one
+            // as added (glows, soft edges)
+            float an = (p.uirc & 4) != 0 ? clamp(cur ? B1.w : B0.w, 0.0, 1.0) : clamp((dm - 0.03) * 12.5, 0.0, 1.0);
+            vec3 r = bbn + (1.0 - an) * (o.rgb - hln);
+            o.rgb = vec3(sat(r.x), sat(r.y), sat(r.z));
+        }
+    }
+    if (p.o8 != 0ul) { AT(UBuf, p.o8, y * p.W + x, 2) = unorm8_pack(o); return; }
+    if ((p.refine & 2) != 0) { AT(V4Buf, p.o, y * p.W + x, 4) = vec4(sat(o.x), sat(o.y), sat(o.z), 1.0); return; }
+    AT(V4Buf, p.o, y * p.W + x, 4) = vec4(qun8f(o.x), qun8f(o.y), qun8f(o.z), 1.0);
+}

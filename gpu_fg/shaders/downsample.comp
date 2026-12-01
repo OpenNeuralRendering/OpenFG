@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// DownsampleRGBAndEstimateUIFused, preset C path B (UI given, HUD-less copied), N = 2, alpha_flag = 1
+// (ref/kernels/ui.py downsample_rgb_and_estimate_ui; pipeline.real step 4). One thread per full pixel; the 2x2 block
+// of a low pixel is lanes l, l ^ 1 (x) and l ^ 16 (y) (subgroups of 32 or 64 lanes). Dispatch unchanged: one workgroup
+// per 16x16 low pixels = 32x32 full pixels, 1024 threads, local index bits: x 0-3, y&1 4, x>>4 5, y>>1 6-9. The
+// sums r0 = c(0,0) + c(1,0), r1 = c(0,1) + c(1,1), s = r0 + r1 as the reference (each lane adds the same two values;
+// IEEE addition and fminn are commutative). UI alpha: point sample (samp 2); HUD-less: bilinear (samp 0). Writes q16 /
+// qun8 as the pipeline stores them. Bit-exact fast paths of fg_common.glsl (no f64, 16-byte loads and stores).
+#include "fg_common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t bb, hl, ui, prev;           // (H, W, 4) f32
+    uint64_t full, hlc, lrgb, lluma, lmask;
+    int W, H, Wl, Hl;
+    float invW, invH;
+    int bbc, hlc_, uic;   // channel codes of bb, hl, ui: 4 = f32 RGBA, < 0 = 8-bit texture as copied (fg_common ld8)
+    int stc;              // state 0x1 / 0xe / 0xf: 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
+    int uia;              // 1: the UI texture's alpha into the HUD-less copy's .w (blend_lite's UI recomposition), else 0
+} p;
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    int x = int(gl_WorkGroupID.x * 32u + (li & 15u) + ((li >> 1) & 16u));
+    int y = int(gl_WorkGroupID.y * 32u + ((li >> 4) & 1u) + ((li >> 5) & 30u));
+    bool in_ = x < p.W && y < p.H;
+    vec3 col = vec3(0);
+    float dl = 0.0;
+    bool msk = false;
+    if (in_) {
+        Img ui = Img(p.ui, p.W, p.H, p.uic), hl = Img(p.hl, p.W, p.H, p.hlc_);
+        vec2 rbu = rect_bounds(float(p.W), p.invW), rbv = rect_bounds(float(p.H), p.invH);
+        vec2 uv = pixel_uv(x, y, p.W, p.H, p.invW, p.invH);
+        vec4 c = ldv(Img(p.bb, p.W, p.H, p.bbc), x, y);
+        float cu = rect1_lohi(uv.x, float(p.W), p.invW, rbu.x, rbu.y), cv = rect1_lohi(uv.y, float(p.H), p.invH, rbv.x, rbv.y);
+        float a = sample_fast(ui, cu, cv, 1).w;
+        vec4 h;
+        // 8-bit HUD-less (values in [0, 1]): at pixel centres the bilinear weights are 0 / 1, the sum is the one tap
+        // with weight 1 (+0 for the others), so read just that tap (same bits as sample_fast; else sample_fast)
+        int hx0, hy0;
+        float ha, hb;
+        coord8(cu, p.W, hx0, ha);
+        coord8(cv, p.H, hy0, hb);
+        int hk = (-p.hlc_) & 7;
+        if (p.hlc_ < 0 && (hk == 1 || hk == 2) && (ha == 0.0 || ha == 1.0) && (hb == 0.0 || hb == 1.0)) {
+            vec4 t = ldv(hl, clamp(hx0 + int(ha), 0, p.W - 1), clamp(hy0 + int(hb), 0, p.H - 1));
+            h = vec4(q16rz2(t.xy), q16rz2(t.zw));
+        } else h = sample_fast(hl, cu, cv, 0);
+        stv(p.hlc, p.stc, y * p.W + x, vec4(h.xyz, p.uia != 0 ? a : 0.0));   // h is f16 rz already
+        msk = a > 0.4;
+        stvq(p.full, p.stc, y * p.W + x, vec4(c.xyz, msk ? 1.0 : 0.0));
+        col = c.rgb;
+        precise float d = luma3(c.rgb) - luma3(ldv(Img(p.prev, p.W, p.H, p.stc), x, y).rgb);
+        dl = abs(d);
+    }
+    precise vec3 r = col + subgroupShuffleXor(col, 1u);
+    precise vec3 s = r + subgroupShuffleXor(r, 16u);
+    float l1 = fminn(dl, subgroupShuffleXor(dl, 1u));
+    float lm = fminn(l1, subgroupShuffleXor(l1, 16u));
+    uint mi = msk ? 1u : 0u;
+    mi |= subgroupShuffleXor(mi, 1u);
+    mi |= subgroupShuffleXor(mi, 16u);
+    int lx = x >> 1, ly = y >> 1;
+    if ((x & 1) != 0 || (y & 1) != 0 || lx >= p.Wl || ly >= p.Hl) return;
+    precise vec3 q = s * 0.25;   // = s / 4 exactly
+    vec2 qz = q16rz2(vec2(q.z, lm));
+    AT(V4Buf, p.lrgb, ly * p.Wl + lx, 4) = vec4(q16rz2(q.xy), qz.x, 0.0);
+    AT(FBuf, p.lluma, ly * p.Wl + lx, 2) = qz.y;
+    AT(FBuf, p.lmask, ly * p.Wl + lx, 2) = mi != 0u ? 1.0 : 0.0;
+}

@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One pull level (ref/kernels/prev2curr.py _comb + _pulled): S' = 2x2 sum of S (f32, zeros outside) in the
+// shuffle order (hv: (a00 + a10) + (a01 + a11); vh: (a00 + a01) + (a10 + a11)); pulled = (Sx / max(1e-12, Sw),
+// Sy / max(1e-12, Sw), Sw / n), written as f32 (pmode 0) or f16 RNE (pmode 1). S' only if its address != 0.
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t S, So, Po; int w, h, vh, pmode; float n; } p;
+
+vec3 at(int x, int y) {
+    if (x >= p.w || y >= p.h) return vec3(0);
+    int i = 3 * (y * p.w + x);
+    FBuf b = FBuf(p.S);
+    return vec3(b.v[i], b.v[i + 1], b.v[i + 2]);
+}
+void main() {
+    int ow = (p.w + 1) / 2, oh = (p.h + 1) / 2;
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= ow || y >= oh) return;
+    vec3 a00 = at(2 * x, 2 * y), a10 = at(2 * x + 1, 2 * y), a01 = at(2 * x, 2 * y + 1), a11 = at(2 * x + 1, 2 * y + 1);
+    vec3 s;
+    for (int c = 0; c < 3; ++c) {
+        if (p.vh != 0) {
+            precise float l = a00[c] + a01[c], r = a10[c] + a11[c];
+            precise float t = l + r;
+            s[c] = t;
+        } else {
+            precise float l = a00[c] + a10[c], r = a01[c] + a11[c];
+            precise float t = l + r;
+            s[c] = t;
+        }
+    }
+    int o = 3 * (y * ow + x);
+    if (p.So != 0ul) {
+        FBuf(p.So).v[o] = s.x; FBuf(p.So).v[o + 1] = s.y; FBuf(p.So).v[o + 2] = s.z;
+    }
+    float den = max(1e-12, s.z);
+    vec3 q = vec3(fdiv(s.x, den), fdiv(s.y, den), fdiv(s.z, p.n));
+    if (p.pmode == 0) {
+        FBuf(p.Po).v[o] = q.x; FBuf(p.Po).v[o + 1] = q.y; FBuf(p.Po).v[o + 2] = q.z;
+    } else {
+        HBuf(p.Po).v[o] = uint16_t(f16_rn_bits(q.x));
+        HBuf(p.Po).v[o + 1] = uint16_t(f16_rn_bits(q.y));
+        HBuf(p.Po).v[o + 2] = uint16_t(f16_rn_bits(q.z));
+    }
+}

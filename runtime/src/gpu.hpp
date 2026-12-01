@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The kernels on the host's D3D12 device (or its Vulkan device, VkHostGpu). As OpenRR (OpenNR-Denoiser, ours, commit 3d36ea5,
+// gpu/include/opennr_rr/d3d12.hpp + gpu/src/d3d12.cpp, docs/FASE10-D3D12-RUNTIME.md): the pipeline ELF the AMD
+// Vulkan driver builds for our SPIR-V goes to the AMD D3D12 driver (IAmdExtD3DDevice5::CreateComputePipelineFromElf)
+// with the push constants moved to root constants; buffers are reached by GPU virtual address, no descriptor heap.
+// Trimmed here: no image views, no sampler table, no indirect dispatch.
+#pragma once
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+struct ID3D12Device;
+struct ID3D12CommandQueue;
+struct ID3D12CommandAllocator;
+struct ID3D12GraphicsCommandList;
+struct ID3D12Fence;
+struct ID3D12RootSignature;
+struct ID3D12QueryHeap;
+struct ID3D12Resource;
+struct IUnknown;
+
+namespace ofg {
+
+struct Buffer {
+    void* res = nullptr;   // ID3D12Resource* / VkBuffer
+    uint64_t addr = 0;
+    uint64_t size = 0;
+    void* mem = nullptr;   // VkDeviceMemory (Vulkan host)
+};
+
+struct Kernel {
+    void* pso = nullptr;   // ID3D12PipelineState* / VkPipeline
+    std::string name;
+};
+
+// a host texture: ID3D12Resource* + D3D12_RESOURCE_STATES, or VkImage + VkImageLayout + VkFormat; bpp: bytes a texel
+// of what is copied (the depth aspect of a depth/stencil image)
+struct Img {
+    void* res = nullptr;
+    uint32_t state = 0;
+    uint32_t format = 0;
+    uint32_t bpp = 4;
+};
+
+// A Vulkan device on the same adapter that only compiles: SPIR-V -> the driver's pipeline ELF.
+class VkCompiler {
+public:
+    VkCompiler();
+    ~VkCompiler();
+    bool init(const uint8_t luid[8], std::string& err);
+    std::vector<uint8_t> pipeline_elf(const std::string& spv_path, uint32_t subgroup);
+    std::string name, driver_info;
+    uint32_t driver_version = 0;
+    bool coopmat = false;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+constexpr uint32_t kRootDwords = 62;
+constexpr uint32_t kMaxPushBytes = 61 * 4;
+std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk_elf);
+void elf_threads(const std::vector<uint8_t>& elf, uint32_t t[3]);
+
+// What the chain records with on the host's device: D3dGpu (D3D12 lists) or VkHostGpu (Vulkan command buffers)
+class Gpu {
+public:
+    static constexpr uint32_t kSlots = 8;          // recordings in flight (upload ring, timestamps)
+    static constexpr uint32_t kSlotQueries = 512;
+
+    virtual ~Gpu() = default;
+    uint64_t timestamp_frequency() const { return ts_freq_; }
+    uint32_t cache_hits() const { return hits_; }
+    uint32_t cache_misses() const { return misses_; }
+    uint32_t mach() const { return mach_; }   // EF_AMDGPU_MACH of the first driver ELF (0x4e gfx1201), 0 before
+
+    // recording into cl (ID3D12GraphicsCommandList* / VkCommandBuffer) until unbind() (ring slot for timestamps)
+    virtual void bind(void* cl, uint32_t slot) = 0;
+    virtual void unbind() = 0;
+    virtual void* list() const = 0;
+    virtual bool read_stamps(uint32_t slot, std::vector<uint64_t>& ts) = 0;
+
+    virtual Buffer create(uint64_t size) = 0;   // zeroed
+    virtual void destroy(Buffer& b) = 0;
+    virtual void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) = 0;
+    virtual void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) = 0;
+    virtual Kernel load(const std::string& spv_path, uint32_t subgroup = 0) = 0;
+    virtual void destroy(Kernel& k) = 0;
+    virtual void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) = 0;
+    virtual void barrier() = 0;   // the dispatches before seen by the ones after (all buffers)
+    virtual void stamp(const char* label = "#") = 0;
+    bool prof() const { return prof_; }
+    const std::vector<std::string>& labels(uint32_t slot) const { return lab_[slot % kSlots]; }
+    uint32_t queries() const { return nquery_; }
+
+    // texture (subresource 0, box from (0, 0)) -> buffer at off, rows `pitch` bytes apart (multiple of 256);
+    // the texture goes to a copy state and back to its own
+    virtual void copy_texture_to_buffer(const Img& tex, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) = 0;
+    // buffer rows `pitch` apart -> texture (0, 0) w x h, the texture to a copy state and back
+    virtual void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) = 0;
+
+protected:
+    uint64_t ts_freq_ = 1;
+    uint32_t slot_ = 0, nquery_ = 0;
+    uint32_t hits_ = 0, misses_ = 0, mach_ = 0;
+    bool prof_ = getenv("OFG_PROF") != nullptr;
+    std::vector<std::string> lab_[kSlots];
+};
+
+class D3dGpu : public Gpu {
+public:
+    ~D3dGpu() override;
+    bool init(ID3D12Device* dev, VkCompiler* compiler, const std::wstring& cache_dir, std::string& err);
+    ID3D12Device* d3d() const { return dev_; }
+    bool rs_on_pso() const { return desc_ == 1; }   // the PSOs carry our root signature (D3dGpu::load)
+
+    void bind(void* cl, uint32_t slot) override;
+    void unbind() override;
+    void* list() const override { return cl_; }
+    bool read_stamps(uint32_t slot, std::vector<uint64_t>& ts) override;
+    // a list of its own (create-time work, tests): begin_own(), recording, submit_own() waits
+    void begin_own();
+    void submit_own();
+
+    Buffer create(uint64_t size) override;
+    void destroy(Buffer& b) override;
+    void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) override;   // own list, waits
+    void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) override;       // own list, waits
+    Kernel load(const std::string& spv_path, uint32_t subgroup = 0) override;
+    void destroy(Kernel& k) override;
+    void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
+    void barrier() override;   // UAV barrier (all buffers)
+    void stamp(const char* label = "#") override;
+
+    void copy_texture_to_buffer(const Img& tex, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) override;
+    void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) override;
+
+private:
+    std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);
+    Kernel load_elf(const std::string& spv_path, uint32_t subgroup, bool desc);
+    bool desc_works(const std::string& fill32_spv);
+    void wait_own();
+    void bury(IUnknown* u);
+
+    ID3D12Device* dev_ = nullptr;
+    void* ext_ = nullptr;   // IAmdExtD3DDevice5
+    int desc_ = -1;         // ELF + D3D12 desc works: -1 not tried yet
+    VkCompiler* compiler_ = nullptr;
+    std::wstring cache_;
+    ID3D12RootSignature* rs_ = nullptr;
+    ID3D12CommandQueue* q_ = nullptr;
+    ID3D12CommandAllocator* ca_ = nullptr;
+    ID3D12GraphicsCommandList* own_ = nullptr;
+    ID3D12Fence* fence_ = nullptr;
+    uint64_t fv_ = 0;
+    ID3D12QueryHeap* qh_ = nullptr;
+    ID3D12Resource* qrb_ = nullptr;
+    ID3D12GraphicsCommandList* cl_ = nullptr;
+    bool dirty_ = false;
+    const Kernel* bound_ = nullptr;
+    std::mutex own_m_;
+    std::vector<std::pair<uint64_t, IUnknown*>> grave_;
+    uint64_t binds_ = 0;
+};
+
+// The game's own VkDevice (made with OfgPrepareVkDevice's additions): SPIR-V straight to pipelines there, buffers by
+// device address, everything recorded into the host's command buffers. No queue of its own: the weights upload and
+// the zero fill of new buffers go into the next recording. vkhost.cpp.
+class VkHostGpu : public Gpu {
+public:
+    VkHostGpu();
+    ~VkHostGpu() override;
+    // phys / dev: VkPhysicalDevice / VkDevice; gdpa: PFN_vkGetDeviceProcAddr (null: the loader's)
+    bool init(void* phys, void* dev, void* gdpa, std::string& err);
+
+    void bind(void* cl, uint32_t slot) override;
+    void unbind() override;
+    void* list() const override;
+    bool read_stamps(uint32_t slot, std::vector<uint64_t>& ts) override;
+
+    Buffer create(uint64_t size) override;
+    void destroy(Buffer& b) override;
+    void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) override;   // at the next bind
+    void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) override;       // not offered (throws)
+    Kernel load(const std::string& spv_path, uint32_t subgroup = 0) override;
+    void destroy(Kernel& k) override;
+    void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
+    void barrier() override;
+    void stamp(const char* label = "#") override;
+
+    void copy_texture_to_buffer(const Img& tex, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) override;
+    void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+// at the game's vkCreateDevice (vkhost.cpp): what the kernels need added to its VkDeviceCreateInfo
+int vk_prepare_device(void* phys, const void* in, void* out, void** token, std::string& why);
+int vk_finish_device(void* token, void* device, std::string* added);
+
+}  // namespace ofg

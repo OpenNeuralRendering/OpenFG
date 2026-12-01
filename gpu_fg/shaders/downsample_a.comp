@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Presets A/B variant of downsample.comp (same code): path B with alpha_flag = 0 (0xe alpha = the UI alpha, q16) and
+// no HUD-less copy (write_hl = 0; hl / hlc unused).
+// DownsampleRGBAndEstimateUIFused, preset C path B (UI given, HUD-less copied), N = 2, alpha_flag = 1
+// (ref/kernels/ui.py downsample_rgb_and_estimate_ui; pipeline.real step 4). One thread per full pixel; the 2x2 block
+// of a low pixel is lanes l, l ^ 1 (x) and l ^ 16 (y) (subgroups of 32 or 64 lanes). Dispatch unchanged: one workgroup
+// per 16x16 low pixels = 32x32 full pixels, 1024 threads, local index bits: x 0-3, y&1 4, x>>4 5, y>>1 6-9. The
+// sums r0 = c(0,0) + c(1,0), r1 = c(0,1) + c(1,1), s = r0 + r1 as the reference (each lane adds the same two values;
+// IEEE addition and fminn are commutative). UI alpha: point sample (samp 2); HUD-less: bilinear (samp 0). Writes q16 /
+// qun8 as the pipeline stores them. Bit-exact fast paths of fg_common.glsl (no f64, 16-byte loads and stores).
+#include "fg_common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t bb, hl, ui, prev;           // (H, W, 4) f32
+    uint64_t full, hlc, lrgb, lluma, lmask;
+    int W, H, Wl, Hl;
+    float invW, invH;
+} p;
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    int x = int(gl_WorkGroupID.x * 32u + (li & 15u) + ((li >> 1) & 16u));
+    int y = int(gl_WorkGroupID.y * 32u + ((li >> 4) & 1u) + ((li >> 5) & 30u));
+    bool in_ = x < p.W && y < p.H;
+    vec3 col = vec3(0);
+    float dl = 0.0;
+    bool msk = false;
+    if (in_) {
+        Img ui = Img(p.ui, p.W, p.H, 4);
+        vec2 rbu = rect_bounds(float(p.W), p.invW), rbv = rect_bounds(float(p.H), p.invH);
+        vec2 uv = pixel_uv(x, y, p.W, p.H, p.invW, p.invH);
+        vec4 c = V4Buf(p.bb).v[y * p.W + x];
+        float cu = rect1_lohi(uv.x, float(p.W), p.invW, rbu.x, rbu.y), cv = rect1_lohi(uv.y, float(p.H), p.invH, rbv.x, rbv.y);
+        float a = sample_fast(ui, cu, cv, 1).w;
+        msk = a > 0.4;
+        V4Buf(p.full).v[y * p.W + x] = vec4(q16rz(c.x), q16rz(c.y), q16rz(c.z), q16rz(a));
+        col = c.rgb;
+        precise float d = luma3(c.rgb) - luma3(V4Buf(p.prev).v[y * p.W + x].rgb);
+        dl = abs(d);
+    }
+    precise vec3 r = col + subgroupShuffleXor(col, 1u);
+    precise vec3 s = r + subgroupShuffleXor(r, 16u);
+    float l1 = fminn(dl, subgroupShuffleXor(dl, 1u));
+    float lm = fminn(l1, subgroupShuffleXor(l1, 16u));
+    uint mi = msk ? 1u : 0u;
+    mi |= subgroupShuffleXor(mi, 1u);
+    mi |= subgroupShuffleXor(mi, 16u);
+    int lx = x >> 1, ly = y >> 1;
+    if ((x & 1) != 0 || (y & 1) != 0 || lx >= p.Wl || ly >= p.Hl) return;
+    precise vec3 q = s * 0.25;   // = s / 4 exactly
+    V4Buf(p.lrgb).v[ly * p.Wl + lx] = vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0);
+    FBuf(p.lluma).v[ly * p.Wl + lx] = q16rz(lm);
+    FBuf(p.lmask).v[ly * p.Wl + lx] = mi != 0u ? 1.0 : 0.0;
+}

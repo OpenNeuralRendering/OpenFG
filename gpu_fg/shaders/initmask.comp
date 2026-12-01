@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// InitMvecQualityMask (ref/kernels/prev2curr.py init_mvec_quality_mask), first frame (history 0):
+// 0x14 = q16((sat(((r + g) + b) / 3), 0)) of the low RGB 0x11.
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t src, o; int W, H; } p;
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    vec4 c = fetch(Img(p.src, p.W, p.H, 4), x, y);
+    precise float rg = c.x + c.y;
+    precise float s = c.z + rg;
+    int i = y * p.W + x;
+    FBuf(p.o).v[2 * i] = q16rz(sat(fdiv(s, 3.0)));
+    FBuf(p.o).v[2 * i + 1] = 0.0;
+}

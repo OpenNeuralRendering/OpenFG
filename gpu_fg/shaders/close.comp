@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Prev2CurrUnpackPull, closing part: 3x3 closing (dilate then erode, outside = 0) of bit1 over the 5x5 window,
+// flags (bit0 = region to fill, bit1 = weight 1) and the level-0 sums S = (PX w0, PY w0, w0) for the pull.
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t bits, p2c, flags, S; int W, H; } p;
+
+bool b1(int x, int y) {
+    if (x < 0 || y < 0 || x >= p.W || y >= p.H) return false;
+    return (UBuf(p.bits).v[y * p.W + x] & 2u) != 0u;
+}
+bool dil(int x, int y) {   // dil[j][i] = OR of b1 over the 3x3 around (x, y); evaluated inside the padded frame
+    for (int j = -1; j <= 1; ++j)
+        for (int i = -1; i <= 1; ++i)
+            if (b1(x + i, y + j)) return true;
+    return false;
+}
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    int i = y * p.W + x;
+    bool closed = true;
+    for (int j = -1; j <= 1 && closed; ++j)
+        for (int k = -1; k <= 1; ++k)
+            if (!dil(x + k, y + j)) { closed = false; break; }
+    bool bit0 = (UBuf(p.bits).v[i] & 1u) != 0u;
+    float w0 = (bit0 && !closed) ? 1.0 : 0.0;
+    UBuf(p.flags).v[i] = ((bit0 && !closed) ? 2u : 0u) | (closed ? 1u : 0u);
+    precise float sx = FBuf(p.p2c).v[2 * i] * w0, sy = FBuf(p.p2c).v[2 * i + 1] * w0;
+    FBuf(p.S).v[3 * i] = sx;
+    FBuf(p.S).v[3 * i + 1] = sy;
+    FBuf(p.S).v[3 * i + 2] = w0;
+}

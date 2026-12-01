@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// DL1Net_Output (ref/kernels/blend.py dl1net_output), use_mask = 1, use_force = 1. Tensor f32 (Ht, Wt, 16)
+// (for now the numpy DL1Net output). Writes 0x16 (a0, a1), 0x17 (b0, b1), 0x7 w, all q16.
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t T, mask, fa, fb, oa, ob, ow;
+    int W, H, Wt, Ht, pl, pr, pt, pb;
+    int t16;   // 1: T is the DL1Net's f16 output as it is (no h2f pass; f16 -> f32 is exact)
+} p;
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    int X = p.pl + min(x >> 1, p.Wt - p.pl - p.pr - 1);
+    int Y = p.pt + min(y >> 1, p.Ht - p.pt - p.pb - 1);
+    int sub = (x & 1) + 2 * (y & 1);
+    uint b = uint((Y * p.Wt + X) * 16 + sub);
+    float a0, a1, b0, b1;
+    if (p.t16 != 0) {
+        HBuf T = HBuf(p.T);
+        a0 = h2f(uint(T.v[b])), a1 = h2f(uint(T.v[b + 4u])), b0 = h2f(uint(T.v[b + 8u])), b1 = h2f(uint(T.v[b + 12u]));
+    } else a0 = FBuf(p.T).v[b], a1 = FBuf(p.T).v[b + 4u], b0 = FBuf(p.T).v[b + 8u], b1 = FBuf(p.T).v[b + 12u];
+    int i = y * p.W + x;
+    float m = FBuf(p.mask).v[i];
+    precise float na = -1000.0 - a0, nb = -1000.0 - b0;
+    a0 = pfma(na, m, a0);
+    b0 = pfma(nb, m, b0);
+    float w = sigmoid_diff(b0, b1);
+    if (FBuf(p.fa).v[i] > 0.99) { precise float q = a0 + -1000.0, r = a1 + 1000.0; a0 = q; a1 = r; }
+    if (FBuf(p.fb).v[i] > 0.99) { precise float q = b0 + -1000.0, r = b1 + 1000.0; b0 = q; b1 = r; }
+    FBuf(p.oa).v[2 * i] = q16rz(a0); FBuf(p.oa).v[2 * i + 1] = q16rz(a1);
+    FBuf(p.ob).v[2 * i] = q16rz(b0); FBuf(p.ob).v[2 * i + 1] = q16rz(b1);
+    FBuf(p.ow).v[i] = q16rz(w);
+}

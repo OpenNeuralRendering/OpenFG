@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// _products(_pad_to(level, oh, ow)) of ref/kernels/prev2curr.py: f16 level (x, y, w) -> f32 (x w, y w, w), zeros
+// outside the level (raw != 0: just the f16 -> f32 padding, PushFine's start). Also pulled = _pulled(S, n) in f32 when Po != 0 (prev2curr_push's pulled[0]).
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t L, So, Po; int lw, lh, ow, oh; float n; int raw; } p;
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.ow || y >= p.oh) return;
+    vec3 s = vec3(0);
+    if (x < p.lw && y < p.lh) {
+        int i = 3 * (y * p.lw + x);
+        float a = h2f(HBuf(p.L).v[i]), b = h2f(HBuf(p.L).v[i + 1]), w = h2f(HBuf(p.L).v[i + 2]);
+        precise float aw = a * w, bw = b * w;
+        s = p.raw != 0 ? vec3(a, b, w) : vec3(aw, bw, w);
+    }
+    int o = 3 * (y * p.ow + x);
+    FBuf(p.So).v[o] = s.x; FBuf(p.So).v[o + 1] = s.y; FBuf(p.So).v[o + 2] = s.z;
+    if (p.Po != 0ul) {
+        float den = max(1e-12, s.z);
+        FBuf(p.Po).v[o] = fdiv(s.x, den); FBuf(p.Po).v[o + 1] = fdiv(s.y, den); FBuf(p.Po).v[o + 2] = fdiv(s.z, p.n);
+    }
+}

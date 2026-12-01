@@ -1,0 +1,115 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OutputPull (ref/kernels/interm.py output_pull): the generated frame from the two candidates, the DL2Net vectors
+// and alpha (lowres, f16 x 8 per cell, bilinear at p / s) and the hole mask (3x3 closing, halo 20x20 in shared memory,
+// outside = hole). The alpha sigmoids come per low-res cell from osig.comp (sig). Out: color (H, W, 4) f32, mask (H, W) f32, and pull level 1
+// in the same kernel: S1 (f32 sums) and L1 (f16) at ((W + 1) / 2, (H + 1) / 2). ia / ib: f16 x 4 (fused.comp).
+// color (f32) and / or o8 (the final frame as RGBA8 = qun8) only when their address != 0.
+#include "fg_common.glsl"
+#include "interm_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t ia, ib, inp, lo, color, mask, S1, sig, L1, o8;
+    int W, H, wl, hl, s;
+} p;
+
+shared bool sm_m[20][20];
+shared bool sm_d[18][18];
+shared vec4 sm_s[16][16];
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U2Buf { uvec2 v[]; };
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
+vec4 lo4(int x, int y) {   // channels 0..3 of a cell (one 16-byte load)
+    uvec4 w = U4Buf(p.lo).v[y * p.wl + x];
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+vec3 px3(uint64_t a, int x, int y) {
+    uvec2 w = U2Buf(a).v[y * p.W + x];
+    return ftz(vec3(unpackHalf2x16(w.x), unpackHalf2x16(w.y).x));
+}
+vec3 bilerp(uint64_t img, float px, float py) {
+    int ix = ifloor_i(px), iy = ifloor_i(py);
+    float fx = isub(px, float(ix)), fy = isub(py, float(iy));
+    int x0 = max(min(ix, p.W - 1), 0), x1 = max(min(ix + 1, p.W - 1), 0);
+    int y0 = max(min(iy, p.H - 1), 0), y1 = max(min(iy + 1, p.H - 1), 0);
+    float gx = isub(1.0, fx), gy = isub(1.0, fy);
+    float w00 = imul(gx, gy), w10 = imul(fx, gy), w01 = imul(gx, fy), w11 = imul(fx, fy);
+    vec3 c00 = px3(img, x0, y0), c10 = px3(img, x1, y0), c01 = px3(img, x0, y1), c11 = px3(img, x1, y1);
+    vec3 r;
+    for (int c = 0; c < 3; ++c) {
+        float acc = ifma(w00, c00[c], imul(w10, c10[c]));
+        acc = ifma(w01, c01[c], acc);
+        r[c] = ifma(w11, c11[c], acc);
+    }
+    return r;
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
+    int ox = int(gl_WorkGroupID.x) * 16, oy = int(gl_WorkGroupID.y) * 16;
+    for (int i = ly * 16 + lx; i < 400; i += 256) {
+        int X = ox + i % 20 - 2, Y = oy + i / 20 - 2;
+        bool m = true;
+        if (X >= 0 && Y >= 0 && X < p.W && Y < p.H) m = ftz(FBuf(p.inp).v[Y * p.W + X]) > 0.0;
+        sm_m[i / 20][i % 20] = m;
+    }
+    barrier();
+    for (int i = ly * 16 + lx; i < 324; i += 256) {
+        int a = i / 18, b = i % 18;
+        bool d = false;
+        for (int dy = 0; dy < 3; ++dy) for (int dx = 0; dx < 3; ++dx) d = d || sm_m[a + dy][b + dx];
+        sm_d[a][b] = d;
+    }
+    barrier();
+    int x = ox + lx, y = oy + ly;
+    vec4 S = vec4(0);
+    if (x < p.W && y < p.H) {
+    bool hole = true;
+    for (int dy = 0; dy < 3; ++dy) for (int dx = 0; dx < 3; ++dx) hole = hole && sm_d[ly + dy][lx + dx];
+
+    float fxp = float(x), fyp = float(y);
+    float rs = 1.0 / float(p.s);   // s = 1, 2, 4, 8, 16: exact
+    float ly_ = ifmin(imul(rs, fyp), isub(float(p.hl), 1.0));
+    float lx_ = ifmin(imul(rs, fxp), isub(float(p.wl), 1.0));
+    int iy0 = itrunc_i(floor(ly_)), ix0 = itrunc_i(floor(lx_));
+    int iy1 = min(iy0 + 1, p.hl - 1), ix1 = min(ix0 + 1, p.wl - 1);
+    float fy = isub(ly_, float(iy0)), fx = isub(lx_, float(ix0));
+    float gx = isub(1.0, fx), gy = isub(1.0, fy);
+    float v[4];
+    vec4 l00 = lo4(ix0, iy0), l10 = lo4(ix1, iy0), l01 = lo4(ix0, iy1), l11 = lo4(ix1, iy1);
+    for (int c = 0; c < 4; ++c) {
+        float top = ifma(gx, l00[c], imul(fx, l10[c]));
+        float bot = ifma(gx, l01[c], imul(fx, l11[c]));
+        v[c] = imul(ifma(gy, top, imul(fy, bot)), float(p.s));
+    }
+    FBuf sg = FBuf(p.sig);
+    float st_ = ifma(gx, sg.v[iy0 * p.wl + ix0], imul(fx, sg.v[iy0 * p.wl + ix1]));
+    float sb_ = ifma(gx, sg.v[iy1 * p.wl + ix0], imul(fx, sg.v[iy1 * p.wl + ix1]));
+    float alpha = ifma(gy, st_, imul(fy, sb_));
+    vec3 a = bilerp(p.ia, iadd(v[0], fxp), iadd(v[1], fyp));
+    vec3 b = bilerp(p.ib, iadd(v[2], fxp), iadd(v[3], fyp));
+    float na = isub(1.0, alpha);
+    vec3 rgb;
+    for (int c = 0; c < 3; ++c) rgb[c] = hole ? 0.0 : isat(ifma(alpha, a[c], imul(na, b[c])));
+    uint o = uint(y * p.W + x);
+    if (p.color != 0ul) V4Buf(p.color).v[o] = vec4(rgb, 1.0);
+    if (p.o8 != 0ul) UBuf(p.o8).v[o] = unorm8_pack(vec4(rgb, 1.0));   // final frame where not a hole (PushFine mode 2)
+    S = vec4(rgb, hole ? 0.0 : 1.0);
+    FBuf(p.mask).v[o] = hole ? 1.0 : 0.0;
+    }
+    // pull level 1 (opl.comp, k = 1): 2x2 sums (a00 + a01) + (a10 + a11), zeros outside
+    sm_s[ly][lx] = S;
+    barrier();
+    if (lx >= 8 || ly >= 8) return;
+    int cx = ox / 2 + lx, cy = oy / 2 + ly, w1 = (p.W + 1) / 2, h1 = (p.H + 1) / 2;
+    if (cx >= w1 || cy >= h1) return;
+    vec4 a00 = sm_s[2 * ly][2 * lx], a01 = sm_s[2 * ly][2 * lx + 1], a10 = sm_s[2 * ly + 1][2 * lx], a11 = sm_s[2 * ly + 1][2 * lx + 1];
+    vec4 s;
+    for (int c = 0; c < 4; ++c) s[c] = iadd(iadd(a00[c], a01[c]), iadd(a10[c], a11[c]));
+    uint q = uint(cy * w1 + cx);
+    V4Buf(p.S1).v[q] = s;
+    float den = ifmax(EPS_W, s.w);
+    for (int c = 0; c < 3; ++c) HBuf(p.L1).v[4u * q + uint(c)] = uint16_t(if16_bits(idiv(s[c], den)));
+    HBuf(p.L1).v[4u * q + 3u] = uint16_t(if16_bits(idiv(s.w, 4.0)));
+}

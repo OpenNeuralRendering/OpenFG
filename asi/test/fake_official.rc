@@ -1,0 +1,4 @@
+#define FAKE_PRODUCT_VERSION "0.9.5-final (test)"
+#define FAKE_MAJOR 0
+#define FAKE_MINOR 9
+#include "fake_opti.rc"

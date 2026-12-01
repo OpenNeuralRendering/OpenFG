@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A texture copied as is (CopyTextureRegion into a buffer, rows `pitch` bytes apart) -> the (H, W, C) f32 layout the
+// chain reads. UNORM k -> k / (2^n - 1) by IEEE f32 division (as numpy's uint8 / 255), f16 -> f32 exact. When the
+// destination size differs (MVs at another size than depth), nearest texel of the source. xfer 1: scRGB color ->
+// PQ BT.2020 (hdr.glsl), alpha kept.
+#include "fg_common.glsl"
+#include "hdr.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t src, dst;
+    uint pitch;
+    int sw, sh, dw, dh, fmt, ch, xfer;
+    float pw;   // HDR paper white of the SDR-like space, scRGB units (2.5 = 200 nits)
+} p;
+
+// formats (runtime.cpp kFormats)
+const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RG16F = 5, F_RG32F = 6, F_R32F = 7, F_R16F = 8,
+          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12;
+
+uint ld(uint byte_off) { return UBuf(p.src).v[byte_off >> 2]; }
+// unsigned small floats (5-bit exponent): normal, denormal (exponent 0), inf/nan (31) as f32 inf/nan
+float f11(uint v) {
+    uint e = v >> 6, m = v & 63u;
+    if (e == 0u) return float(m) * exp2(-20.0);
+    return uintBitsToFloat(e == 31u ? (0x7F800000u | (m << 17)) : ((e + 112u) << 23) | (m << 17));
+}
+float f10(uint v) {
+    uint e = v >> 5, m = v & 31u;
+    if (e == 0u) return float(m) * exp2(-19.0);
+    return uintBitsToFloat(e == 31u ? (0x7F800000u | (m << 18)) : ((e + 112u) << 23) | (m << 18));
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.dw || y >= p.dh) return;
+    int sx = p.dw == p.sw ? x : min(p.sw - 1, ((2 * x + 1) * p.sw) / (2 * p.dw));
+    int sy = p.dh == p.sh ? y : min(p.sh - 1, ((2 * y + 1) * p.sh) / (2 * p.dh));
+    uint row = uint(sy) * p.pitch;
+    vec4 v = vec4(0, 0, 0, 1);
+    if (p.fmt == F_RGBA8 || p.fmt == F_BGRA8) {
+        uint w = ld(row + uint(sx) * 4u);
+        v = vec4(fdiv(float(w & 255u), 255.0), fdiv(float((w >> 8) & 255u), 255.0), fdiv(float((w >> 16) & 255u), 255.0),
+                 fdiv(float(w >> 24), 255.0));
+        if (p.fmt == F_BGRA8) v = v.zyxw;
+    } else if (p.fmt == F_RGB10A2) {
+        uint w = ld(row + uint(sx) * 4u);
+        v = vec4(fdiv(float(w & 1023u), 1023.0), fdiv(float((w >> 10) & 1023u), 1023.0), fdiv(float((w >> 20) & 1023u), 1023.0),
+                 fdiv(float(w >> 30), 3.0));
+    } else if (p.fmt == F_RGBA16F) {
+        uint o = row + uint(sx) * 8u;
+        v = vec4(unpackHalf2x16(ld(o)), unpackHalf2x16(ld(o + 4u)));
+    } else if (p.fmt == F_RG16F) {
+        v.xy = unpackHalf2x16(ld(row + uint(sx) * 4u));
+    } else if (p.fmt == F_RG32F) {
+        uint o = row + uint(sx) * 8u;
+        v.xy = vec2(uintBitsToFloat(ld(o)), uintBitsToFloat(ld(o + 4u)));
+    } else if (p.fmt == F_R32F) {
+        v.x = uintBitsToFloat(ld(row + uint(sx) * 4u));
+    } else if (p.fmt == F_R16F || p.fmt == F_R16) {
+        uint o = row + uint(sx) * 2u;
+        uint h = (ld(o & ~3u) >> ((o & 2u) * 8u)) & 0xFFFFu;
+        v.x = p.fmt == F_R16F ? unpackHalf2x16(h).x : fdiv(float(h), 65535.0);
+    } else if (p.fmt == F_R11G11B10F) {
+        uint w = ld(row + uint(sx) * 4u);
+        v.xyz = vec3(f11(w & 2047u), f11((w >> 11) & 2047u), f10(w >> 22));
+    } else if (p.fmt == F_D24) {
+        v.x = fdiv(float(ld(row + uint(sx) * 4u) & 0xFFFFFFu), 16777215.0);
+    } else if (p.fmt == F_RGBA32F) {
+        uint o = row + uint(sx) * 16u;
+        v = vec4(uintBitsToFloat(ld(o)), uintBitsToFloat(ld(o + 4u)), uintBitsToFloat(ld(o + 8u)), uintBitsToFloat(ld(o + 12u)));
+    }
+    if (p.pw != PW) {
+        if (p.xfer == 5) v.xyz = hdr10_to_work_pw(v.xyz, p.pw);
+        else if (p.xfer != 0) v.xyz = scrgb_to_work_pw(v.xyz, p.xfer, p.pw);
+    } else if (p.xfer == 5) v.xyz = hdr10_to_work(v.xyz);
+    else if (p.xfer != 0) v.xyz = scrgb_to_work(v.xyz, p.xfer);
+    int i = (y * p.dw + x) * p.ch;
+    FBuf(p.dst).v[i] = v.x;
+    if (p.ch > 1) FBuf(p.dst).v[i + 1] = v.y;
+    if (p.ch > 2) {
+        FBuf(p.dst).v[i + 2] = v.z;
+        FBuf(p.dst).v[i + 3] = v.w;
+    }
+}

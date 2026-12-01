@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scatter3d (ref/kernels/prev2curr.py scatter3d): writes 0.0 into the 2x2 footprint of x + mv (out cleared to 1.0
+// by the host). mv in pixels of (mv_w, mv_h) (mv_is_uv = 0), point sampler.
+#include "fg_common.glsl"
+#include "p2c_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t mv, o; int W, H, mvw, mvh, is_uv; } p;
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    vec4 m = sample_fast(Img(p.mv, p.mvw, p.mvh, 2), uv.x, uv.y, 1);
+    float mx = m.x, my = m.y;
+    if (p.is_uv == 0) { mx = fdiv(mx, float(p.mvw)); my = fdiv(my, float(p.mvh)); }
+    precise float fx = mx * float(p.W), fy = my * float(p.H);
+    int tx = x + trunc_s32(fx), ty = y + trunc_s32(fy);
+    int sx = fx > 0.0 ? 1 : -1, sy = fy > 0.0 ? 1 : -1;
+    for (int ax = 0; ax < 2; ++ax)
+        for (int ay = 0; ay < 2; ++ay) {
+            int X = tx + ax * sx, Y = ty + ay * sy;
+            if (X >= 0 && Y >= 0 && X < p.W && Y < p.H) FBuf(p.o).v[Y * p.W + X] = 0.0;
+        }
+}

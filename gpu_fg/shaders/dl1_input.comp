@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// DL1Net_Input (ref/kernels/blend.py dl1net_input / dl1net_input_features), bilinear sampler (samp 0).
+// One thread per tensor sub-pixel (2 Wt x 2 Ht): features of pixel (gx - 2 pad_l, gy - 2 pad_t), zeros outside
+// the image; tensor f16 RNE NHWC (Ht, Wt, 48), channel 4 k + (dx + 2 dy). In-image threads also write
+// out_prod (0x18, qun8) and out_err (0x14, q16).
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t t0, t8, t16, t24, t32, t40, t48, fuv, fpx, t72, T, prod, err;
+    int W, H, sx, sy, Wt, Ht, pl, pt;
+} p;
+
+float err3(vec4 a, vec4 b) {
+    precise float d = abs(a.x - b.x) + abs(a.y - b.y);
+    precise float e = abs(a.z - b.z) + d;
+    return sat(fdiv(e, 3.0));
+}
+void main() {
+    int gx = int(gl_GlobalInvocationID.x), gy = int(gl_GlobalInvocationID.y);
+    if (gx >= 2 * p.Wt || gy >= 2 * p.Ht) return;
+    int x = gx - 2 * p.pl, y = gy - 2 * p.pt;
+    float f[10];
+    for (int k = 0; k < 10; ++k) f[k] = 0.0;
+    if (x >= 0 && y >= 0 && x < p.W && y < p.H) {
+        int W = p.W, H = p.H;
+        vec2 uv = pixel_uv(x, y, W, H);
+        float t72 = sample_fast(Img(p.t72, p.sx, p.sy, 1), uv.x, uv.y, 0).x;   // 0x2c, 0x28, 0x20: motion chain size
+        float t24 = sample_fast(Img(p.t24, W, H, 1), uv.x, uv.y, 0).x;
+        float t16 = sample_fast(Img(p.t16, W, H, 1), uv.x, uv.y, 0).x;
+        precise float pr = (t72 * t24) * t16;
+        AT(FBuf, p.prod, y * W + x, 2) = qun8(sat(pr));
+        Img i0 = Img(p.t0, W, H, 4), i8 = Img(p.t8, W, H, 4);
+        vec4 c0 = fetch(i0, x, y), c8 = fetch(i8, x, y);
+        vec4 fp = sample_fast(Img(p.fpx, p.sx, p.sy, 2), uv.x, uv.y, 0);
+        vec4 fu = sample_fast(Img(p.fuv, p.sx, p.sy, 2), uv.x, uv.y, 0);
+        precise float u0 = uv.x + fu.x, v0 = uv.y + fu.y;
+        vec4 w0 = sample_fast(i0, u0, v0, 0);
+        precise float u8 = uv.x + fdiv(fp.x, float(p.sx)), v8 = uv.y + fdiv(fp.y, float(p.sy));
+        vec4 w8 = sample_fast(i8, u8, v8, 0);
+        float e26 = err3(w8, c0), e25 = err3(w0, c8);
+        AT(V2Buf, p.err, y * W + x, 3) = q16rz2(vec2(e25, e26));
+        float t32 = fetch(Img(p.t32, W, H, 2), x, y).x;
+        float t40 = fetch(Img(p.t40, W, H, 1), x, y).x;
+        float t48 = fetch(Img(p.t48, W, H, 1), x, y).x;
+        f[0] = t40; f[1] = luma3(c0.rgb); f[2] = e26; f[3] = t32; f[4] = t72;
+        f[5] = luma3(c8.rgb); f[6] = e25; f[7] = t16; f[8] = t48; f[9] = 1.0 - t48;
+    }
+    int sub = (gx & 1) + 2 * (gy & 1);
+    uint base = uint(((gy >> 1) * p.Wt + (gx >> 1)) * 48);
+    for (int k = 0; k < 10; ++k) AT(HBuf, p.T, base + uint(4 * k + sub), 1) = uint16_t(f16_rn_bits(f[k]));
+    if (sub == 0)
+        for (int c = 40; c < 48; ++c) AT(HBuf, p.T, base + uint(c), 1) = uint16_t(0);
+}

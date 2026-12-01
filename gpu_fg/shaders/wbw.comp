@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// WarpBlendingWeights (ref/kernels/blend.py warp_blending_weights), bilinear (samp 0). Out 0x1f (q16).
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t ta, tb, ma, mb, o; int W, H, W0, H0; } p;
+
+int mv_index(float u, int W) {
+    precise float q = pfma(u, float(W), -0.5);
+    precise float r = q + -1.1920929e-07;
+    return int(roundEven(r));
+}
+vec2 unpack_mv(uint64_t buf, int ix, int iy, int wm, int hm) {
+    int lin = clamp(iy * wm + ix, 0, wm * hm - 1);
+    uint64_t w = uint64_t(AT(I64Buf, buf, lin, 3));
+    if (w == 0x7FFFFFFF7FFFFFFFul) return vec2(0);
+    return vec2(h2f(uint((w >> 16) & 0xFFFFul)), h2f(uint(w & 0xFFFFul)));
+}
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    int fx = mv_index(uv.x, p.W0), fy = mv_index(uv.y, p.H0);
+    int ix = mv_index(uv.x, p.W), iy = mv_index(uv.y, p.H);
+    vec2 a = unpack_mv(p.ma, ix, iy, p.W, p.H), b = unpack_mv(p.mb, ix, iy, p.W, p.H);
+    Img A = Img(p.ta, p.W0, p.H0, 2), B = Img(p.tb, p.W0, p.H0, 2);
+    vec4 pa = fetch(A, fx, fy), pb = fetch(B, fx, fy);
+    precise float ua = uv.x + b.x, va = uv.y + b.y, ub = uv.x + a.x, vb = uv.y + a.y;
+    vec4 sa = sample_fast(A, ua, va, 0), sb = sample_fast(B, ub, vb, 0);
+    int i = y * p.W + x;
+    AT(V2Buf, p.o, i, 3) = vec2(q16rz(sigmoid_diff(sa.x, pa.y)), q16rz(sigmoid_diff(sb.x, pb.y)));
+}

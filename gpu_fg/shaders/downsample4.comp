@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// DownsampleRGBAndEstimateUIFused, preset C path B (UI given, HUD-less copied), N = 4 (H > 1440), alpha_flag = 1
+// (ref/kernels/ui.py downsample_rgb_and_estimate_ui; downsample.comp is N = 2). One thread per full pixel; the 4x4
+// block of a low pixel is 16 lanes: local index bits x&1 0, (x>>1)&1 1, y&1 2, (y>>1)&1 3, x>>2 4-6, y>>2 7-9 (32x32
+// full pixels per workgroup). Reduction levels x, y, x, y (lanes ^1, ^4, ^2, ^8) as tree_reduce: color add on all
+// four, |dluma| min, min, add, add, then / 4; mask OR.
+#include "fg_common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t bb, hl, ui, prev;           // (H, W, 4) f32
+    uint64_t full, hlc, lrgb, lluma, lmask;
+    int W, H, Wl, Hl;
+    float invW, invH;
+    int bbc, hlc_, uic;   // channel codes of bb, hl, ui: 4 = f32 RGBA, < 0 = 8-bit texture as copied (fg_common ld8)
+    int stc;              // state 0x1 / 0xe / 0xf: 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
+    int uia;              // 1: the UI texture's alpha into the HUD-less copy's .w (blend_lite's UI recomposition), else 0
+} p;
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    int x = int(gl_WorkGroupID.x * 32u + (li & 3u) + ((li >> 2) & 28u));
+    int y = int(gl_WorkGroupID.y * 32u + ((li >> 2) & 3u) + ((li >> 5) & 28u));
+    bool in_ = x < p.W && y < p.H;
+    vec3 col = vec3(0);
+    float dl = 0.0;
+    bool msk = false;
+    if (in_) {
+        Img ui = Img(p.ui, p.W, p.H, p.uic), hl = Img(p.hl, p.W, p.H, p.hlc_);
+        vec2 rbu = rect_bounds(float(p.W), p.invW), rbv = rect_bounds(float(p.H), p.invH);
+        vec2 uv = pixel_uv(x, y, p.W, p.H, p.invW, p.invH);
+        vec4 c = ldv(Img(p.bb, p.W, p.H, p.bbc), x, y);
+        float cu = rect1_lohi(uv.x, float(p.W), p.invW, rbu.x, rbu.y), cv = rect1_lohi(uv.y, float(p.H), p.invH, rbv.x, rbv.y);
+        float a = sample_fast(ui, cu, cv, 1).w;
+        vec4 h;
+        // 8-bit HUD-less (values in [0, 1]): at pixel centres the bilinear weights are 0 / 1, the sum is the one tap
+        // with weight 1 (+0 for the others), so read just that tap (same bits as sample_fast; else sample_fast)
+        int hx0, hy0;
+        float ha, hb;
+        coord8(cu, p.W, hx0, ha);
+        coord8(cv, p.H, hy0, hb);
+        int hk = (-p.hlc_) & 7;
+        if (p.hlc_ < 0 && (hk == 1 || hk == 2) && (ha == 0.0 || ha == 1.0) && (hb == 0.0 || hb == 1.0)) {
+            vec4 t = ldv(hl, clamp(hx0 + int(ha), 0, p.W - 1), clamp(hy0 + int(hb), 0, p.H - 1));
+            h = vec4(q16rz(t.x), q16rz(t.y), q16rz(t.z), q16rz(t.w));
+        } else h = sample_fast(hl, cu, cv, 0);
+        stv(p.hlc, p.stc, y * p.W + x, vec4(q16rz(h.x), q16rz(h.y), q16rz(h.z), p.uia != 0 ? a : 0.0));
+        msk = a > 0.4;
+        stv(p.full, p.stc, y * p.W + x, vec4(q16rz(c.x), q16rz(c.y), q16rz(c.z), msk ? 1.0 : 0.0));
+        col = c.rgb;
+        precise float d = luma3(c.rgb) - luma3(ldv(Img(p.prev, p.W, p.H, p.stc), x, y).rgb);
+        dl = abs(d);
+    }
+    precise vec3 r1 = col + subgroupShuffleXor(col, 1u);
+    precise vec3 r2 = r1 + subgroupShuffleXor(r1, 4u);
+    precise vec3 r3 = r2 + subgroupShuffleXor(r2, 2u);
+    precise vec3 s = r3 + subgroupShuffleXor(r3, 8u);
+    float l1 = fminn(dl, subgroupShuffleXor(dl, 1u));
+    float l2 = fminn(l1, subgroupShuffleXor(l1, 4u));
+    precise float l3 = l2 + subgroupShuffleXor(l2, 2u);
+    precise float l4 = l3 + subgroupShuffleXor(l3, 8u);
+    uint mi = msk ? 1u : 0u;
+    mi |= subgroupShuffleXor(mi, 1u);
+    mi |= subgroupShuffleXor(mi, 4u);
+    mi |= subgroupShuffleXor(mi, 2u);
+    mi |= subgroupShuffleXor(mi, 8u);
+    int lx = x >> 2, ly = y >> 2;
+    if ((x & 3) != 0 || (y & 3) != 0 || lx >= p.Wl || ly >= p.Hl) return;
+    precise vec3 q = s * 0.0625;   // = s / 16 exactly
+    precise float lm = l4 * 0.25;  // = / 4 exactly
+    V4Buf(p.lrgb).v[ly * p.Wl + lx] = vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0);
+    FBuf(p.lluma).v[ly * p.Wl + lx] = q16rz(lm);
+    FBuf(p.lmask).v[ly * p.Wl + lx] = mi != 0u ? 1.0 : 0.0;
+}

@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The generated frame (RGBA8 words, k of qun8 = k / 255) -> the output texture's format, rows `pitch` bytes apart,
+// for CopyTextureRegion. Also builds the HUD-less-only UI estimate (mode 1): alpha of `ui` = 1 where the backbuffer
+// and the HUD-less differ by more than `thr` in a channel. Mode 2: the frame as f32 (H, W, 4) in `bb` (10-bit and
+// HDR outputs, no 8-bit step), xfer 1: PQ BT.2020 -> scRGB.
+#include "fg_common.glsl"
+#include "hdr.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t src, dst, bb, hl;
+    uint pitch;
+    int W, H, fmt, mode;
+    float thr;
+    int xfer;
+    int bbc, hlc;   // mode 1: channel codes of bb and hl (fg_common ld8); the UI alpha goes out as RGBA8 words
+    float pw;       // HDR paper white of the SDR-like space, scRGB units (2.5 = 200 nits)
+} p;
+
+const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    int i = y * p.W + x;
+    if (p.mode == 1) {
+        vec3 a = ldv(Img(p.bb, p.W, p.H, p.bbc), x, y).rgb, b = ldv(Img(p.hl, p.W, p.H, p.hlc), x, y).rgb;
+        vec3 d = abs(a - b);
+        bool ui = max(d.x, max(d.y, d.z)) > p.thr;
+        if (p.fmt == 11) V4Buf(p.dst).v[i] = vec4(0.0, 0.0, 0.0, ui ? 1.0 : 0.0);   // f32 RGBA (preset A)
+        else UBuf(p.dst).v[i] = ui ? 0xFF000000u : 0u;   // read back as RGBA8 (alpha 255 / 255 = 1 exactly)
+        return;
+    }
+    uint o = uint(y) * p.pitch;
+    if (p.mode == 2) {
+        vec3 c = V4Buf(p.bb).v[i].rgb;
+        if (p.xfer == 5) c = p.pw != PW ? work_to_hdr10_pw(c, p.pw) : work_to_hdr10(c);   // RGB10A2 HDR10: back to PQ codes, packed below
+        if (p.xfer != 0 && p.xfer != 5) {
+            c = p.pw != PW ? work_to_scrgb_pw(c, p.xfer, p.pw) : work_to_scrgb(c, p.xfer);
+            uint q = (o >> 2) + 2u * uint(x);
+            UBuf(p.dst).v[q] = packHalf2x16(c.xy);
+            UBuf(p.dst).v[q + 1u] = packHalf2x16(vec2(c.z, 1.0));
+        } else if (p.fmt == F_RGBA16F) {
+            uint q = (o >> 2) + 2u * uint(x);
+            UBuf(p.dst).v[q] = packHalf2x16(c.xy);
+            UBuf(p.dst).v[q + 1u] = packHalf2x16(vec2(c.z, 1.0));
+        } else {
+            uvec3 k = uvec3(roundEven(clamp(c, 0.0, 1.0) * 1023.0));
+            UBuf(p.dst).v[(o >> 2) + uint(x)] = k.x | (k.y << 10) | (k.z << 20) | 0xC0000000u;
+        }
+        return;
+    }
+    uint w = UBuf(p.src).v[i];
+    uint r = w & 255u, g = (w >> 8) & 255u, b = (w >> 16) & 255u;
+    if (p.fmt == F_RGBA8) {
+        UBuf(p.dst).v[(o >> 2) + uint(x)] = r | (g << 8) | (b << 16) | 0xFF000000u;
+    } else if (p.fmt == F_BGRA8) {
+        UBuf(p.dst).v[(o >> 2) + uint(x)] = b | (g << 8) | (r << 16) | 0xFF000000u;
+    } else if (p.fmt == F_RGB10A2) {
+        // k / 255 -> nearest 10-bit code
+        uint r10 = (r * 1023u + 127u) / 255u, g10 = (g * 1023u + 127u) / 255u, b10 = (b * 1023u + 127u) / 255u;
+        UBuf(p.dst).v[(o >> 2) + uint(x)] = r10 | (g10 << 10) | (b10 << 20) | 0xC0000000u;
+    } else if (p.fmt == F_RGBA16F) {
+        uint q = (o >> 2) + 2u * uint(x);
+        UBuf(p.dst).v[q] = packHalf2x16(vec2(float(r), float(g)) / 255.0);
+        UBuf(p.dst).v[q + 1u] = packHalf2x16(vec2(float(b) / 255.0, 1.0));
+    }
+}

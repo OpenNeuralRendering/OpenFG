@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// One level of the OutputPull / OutputPullMiddle pyramid (ref/kernels/interm.py _pull_levels): S' = 2x2 sum of S
+// in the shuffle order (a00 + a01) + (a10 + a11), zeros outside; level = f16 RNE (rgb / max(EPS_W, w), w / 4^k).
+// kind 0: S is f32 (r, g, b, w) sums; 1: S is an f16 (r, g, b, w) level, read as products (r w, g w, b w, w)
+// (OutputPullMiddle's start). So (f32 sums) only if its address != 0.
+#include "fg_common.glsl"
+#include "interm_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t S, So, Lo; int w, h, kind; float n; } p;
+
+vec4 at(int x, int y) {
+    if (x >= p.w || y >= p.h) return vec4(0);
+    uint i = 4u * uint(y * p.w + x);
+    if (p.kind == 0) return vec4(FBuf(p.S).v[i], FBuf(p.S).v[i + 1u], FBuf(p.S).v[i + 2u], FBuf(p.S).v[i + 3u]);
+    HBuf b = HBuf(p.S);
+    vec4 v = vec4(h2f(b.v[i]), h2f(b.v[i + 1u]), h2f(b.v[i + 2u]), h2f(b.v[i + 3u]));
+    return vec4(imul(v.x, v.w), imul(v.y, v.w), imul(v.z, v.w), v.w);
+}
+void main() {
+    int ow = (p.w + 1) / 2, oh = (p.h + 1) / 2;
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= ow || y >= oh) return;
+    vec4 a00 = at(2 * x, 2 * y), a01 = at(2 * x + 1, 2 * y), a10 = at(2 * x, 2 * y + 1), a11 = at(2 * x + 1, 2 * y + 1);
+    vec4 s;
+    for (int c = 0; c < 4; ++c) s[c] = iadd(iadd(a00[c], a01[c]), iadd(a10[c], a11[c]));
+    uint o = 4u * uint(y * ow + x);
+    if (p.So != 0ul)
+        for (int c = 0; c < 4; ++c) FBuf(p.So).v[o + uint(c)] = s[c];
+    float den = ifmax(EPS_W, s.w);
+    for (int c = 0; c < 3; ++c) HBuf(p.Lo).v[o + uint(c)] = uint16_t(if16_bits(idiv(s[c], den)));
+    HBuf(p.Lo).v[o + 3u] = uint16_t(if16_bits(idiv(s.w, p.n)));
+}

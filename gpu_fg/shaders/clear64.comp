@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ZeroBuffer / ClearUintMax: every u64 of the buffer = (hi << 32) | lo (0x7FFFFFFF7FFFFFFF for the scatter keys).
+#include "fg_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t buf; uint n, lo, hi; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) I64Buf(p.buf).v[i] = int64_t((uint64_t(p.hi) << 32) | uint64_t(p.lo));
+}

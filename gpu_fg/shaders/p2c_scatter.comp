@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// EstimatePrev2CurrScatter (ref/kernels/prev2curr.py estimate_prev2curr_scatter): signed u64 atomicMin of the key
+// (linear depth at the target | static bit | f16 mv.x | f16 mv.y) into the 2x2 footprint of x + mv. Point sampler.
+// Out: scatter keys (W*H i64, cleared to 0x7FFFFFFF7FFFFFFF), dynamic mask 0x23 (qun8).
+#include "fg_common.glsl"
+#include "p2c_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t mv, dep, keys, mask, M;
+    int W, H;
+    float offx, offy, dyn_div, nb_div, dscale;
+    int inverted;
+} p;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    vec3 dd = decode_depth(UBuf(p.dep).v[y * p.W + x], vec2(p.offx, p.offy));
+    float d = dd.x;
+    float lin = lin_depth(d, p.dscale, p.inverted);
+    float X, Y, cx, cy, cw;
+    reproject(uv.x, uv.y, dd.y, dd.z, d, p.M, X, Y, cx, cy, cw);
+    vec2 cam = cam_motion(X, Y, cx, cy, cw, p.W, p.H);
+    Img mvi = Img(p.mv, p.W, p.H, 2);
+    vec4 m = sample_fast(mvi, uv.x, uv.y, 1);
+    precise float mvx = m.x * float(p.W), mvy = m.y * float(p.H);
+    precise float dx = mvx - cam.x, dy = mvy - cam.y;
+    precise float dy2 = dy * dy, my2 = mvy * mvy;
+    float e2 = pfma(dx, dx, dy2);
+    float m2 = pfma(mvx, mvx, my2);
+    bool p10 = e2 > max(1.0, fdiv(m2, p.dyn_div));
+    bool p12 = (cw <= 0.0) || p10;
+    FBuf(p.mask).v[y * p.W + x] = p12 ? 1.0 : 0.0;
+
+    precise float lc = lin * cw;
+    precise float lcl = lc - lin;
+    precise float kd = lin + (p12 ? 0.0 : lcl);
+    uint64_t key = (uint64_t(floatBitsToUint(kd)) << 32) | (uint64_t(f16_rn_bits(mvx)) << 16) | uint64_t(f16_rn_bits(mvy));
+    key = p12 ? (key & ~(1ul << 32)) : (key | (1ul << 32));
+
+    int rx = trunc_s32(mvx), ry = trunc_s32(mvy);
+    int sx = mvx > 0.0 ? 1 : -1, sy = mvy > 0.0 ? 1 : -1;
+    float nb_tol = max(1.0, fdiv(m2, p.nb_div));
+    for (int ax = 0; ax < 2; ++ax)
+        for (int ay = 0; ay < 2; ++ay) {
+            int srcx = x + ax * sx, srcy = y + ay * sy;
+            int tx = srcx + rx, ty = srcy + ry;
+            if (tx < 0 || ty < 0 || tx >= p.W || ty >= p.H) continue;
+            vec4 nb = fetch(mvi, srcx, srcy);
+            precise float ex = nb.x * float(p.W) - mvx;
+            precise float ey = nb.y * float(p.H) - mvy;
+            precise float ey2 = ey * ey;
+            if (!(pfma(ex, ex, ey2) < nb_tol)) continue;
+            atomicMin(I64Buf(p.keys).v[ty * p.W + tx], int64_t(key));
+        }
+}

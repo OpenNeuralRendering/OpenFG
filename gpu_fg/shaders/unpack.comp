@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Prev2CurrUnpackPull, per-pixel part (ref/kernels/prev2curr.py prev2curr_unpack_pull up to the bits): decodes the
+// scatter key, tests it against the camera motion and writes the raw prev->curr vector (PX, PY), the empty mask
+// (0x2c, qun8) and bits (bit0 = dynamic here, bit1 = dynamic and the key does not fit). close.comp does the rest.
+#include "fg_common.glsl"
+#include "p2c_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t mv, dep, dyn, keys, p2c, empty, bits, M;
+    int W, H;
+    float offx, offy, tol, dscale, dmax;
+    int inverted;
+} p;
+
+const int64_t SENT = int64_t(0x7FFFFFFF7FFFFFFFul);
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    int i = y * p.W + x;
+    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    int64_t key = I64Buf(p.keys).v[i];
+    bool empty = key == SENT;
+    uint64_t ku = uint64_t(key);
+    float kmx = empty ? 0.0 : h2f(uint((ku >> 16) & 0xFFFFul));
+    float kmy = empty ? 0.0 : h2f(uint(ku & 0xFFFFul));
+    float kdepth = uintBitsToFloat(uint((ku & 0xFFFFFFFE00000000ul) >> 32));
+    bool dyn_src = !empty && (ku & (1ul << 32)) == 0ul;
+
+    vec3 dd = decode_depth(UBuf(p.dep).v[i], vec2(p.offx, p.offy));
+    float lin = lin_depth(dd.x, p.dscale, p.inverted);
+    float X, Y, cx, cy, cw;
+    reproject(uv.x, uv.y, dd.y, dd.z, dd.x, p.M, X, Y, cx, cy, cw);
+    vec2 cam = cam_motion(X, Y, cx, cy, cw, p.W, p.H);
+    precise float su = uv.x + fdiv(cam.x, float(p.W)), sv = uv.y + fdiv(cam.y, float(p.H));
+    vec4 t = sample_fast(Img(p.mv, p.W, p.H, 2), su, sv, 1);
+    float ex = pfma(t.x, float(p.W), cam.x);
+    float ey = pfma(t.y, float(p.H), cam.y);
+    precise float ey2 = ey * ey;
+    float c26 = pfma(ex, ex, ey2);
+    bool p3 = sample_fast(Img(p.dyn, p.W, p.H, 1), uv.x, uv.y, 1).x != 0.0;
+    float a = kdepth <= 0.0 ? 0.0 : (p.dmax <= kdepth ? p.dmax : kdepth);
+    precise float lc = lin * cw;
+    float e = p3 ? lin : lc;
+    float b = e <= 0.0 ? 0.0 : (e >= p.dmax ? p.dmax : e);
+    precise float ab = a - b;
+    bool p4 = (abs(ab) > p.tol) || empty;
+    bool keep_cam = !p3 && (p4 || (c26 < 0.25) || !dyn_src);
+    FBuf(p.p2c).v[2 * i] = keep_cam ? cam.x : -kmx;
+    FBuf(p.p2c).v[2 * i + 1] = keep_cam ? cam.y : -kmy;
+    FBuf(p.empty).v[i] = empty ? 1.0 : 0.0;
+    UBuf(p.bits).v[i] = (p3 ? 1u : 0u) | ((p3 && p4) ? 2u : 0u);
+}

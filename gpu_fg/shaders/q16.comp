@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// In-place f16 'rz' quantization of n floats (pipeline.q16 on a resource written in f32, e.g. 0x28).
+#include "fg_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t buf; uint n; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) FBuf(p.buf).v[i] = q16rz(FBuf(p.buf).v[i]);
+}

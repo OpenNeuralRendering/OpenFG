@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The solve after each mfit pass: the parts' 77 sums in parallel (each in slot order), then one thread solves the
+// weighted normal equations (Jacobi-scaled Cholesky, f32) and writes M and its inverse (16 + 16 floats, as setm) into
+// m; identity when the system is singular or the result is not sane. Push constants as mfit.
+#include "fg_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t depth, mv, part, m;
+    int rw, rh, step, mode, nslots;
+    float sx, sy, sig;
+} p;
+
+const int NU = 11, NS = 77;
+shared float tot[NS];
+
+void main() {
+    // the 77 sums over the slots in parallel, then one thread solves
+    for (uint k = gl_LocalInvocationID.x; k < uint(NS); k += 128u) {
+        float t = 0.0;
+        for (int sl = 0; sl < p.nslots; sl += 16) {   // 16 loads in flight, added in slot order (nslots: a multiple of 16)
+            float v[16];
+            [[unroll]] for (int q = 0; q < 16; ++q) v[q] = FBuf(p.part).v[(sl + q) * NS + int(k)];
+            [[unroll]] for (int q = 0; q < 16; ++q) t += v[q];
+        }
+        tot[k] = t;
+    }
+    barrier();
+    if (gl_LocalInvocationID.x != 0u) return;
+    // every loop unrolled (no break, no row index from data): the arrays stay in registers, not scratch
+    float N[11][11], r[11];
+    int k0 = 0;
+    [[unroll]] for (int i = 0; i < NU; ++i)
+        [[unroll]] for (int j = i; j < NU; ++j) N[i][j] = tot[k0++];
+    [[unroll]] for (int i = 0; i < NU; ++i) r[i] = tot[66 + i];
+    float D[11];
+    bool ok = true;
+    [[unroll]] for (int i = 0; i < NU; ++i) { ok = ok && N[i][i] > 0.0; D[i] = N[i][i] > 0.0 ? 1.0 / sqrt(N[i][i]) : 0.0; }
+    [[unroll]] for (int i = 0; i < NU; ++i)
+        [[unroll]] for (int j = i; j < NU; ++j) { N[i][j] *= D[i] * D[j]; N[j][i] = N[i][j]; }
+    [[unroll]] for (int i = 0; i < NU; ++i) r[i] *= D[i];
+    // Cholesky N = L L^T in place (lower), then L y = r, L^T s = y
+    [[unroll]] for (int j = 0; j < NU; ++j) {
+        float s = N[j][j];
+        [[unroll]] for (int k = 0; k < j; ++k) s -= N[j][k] * N[j][k];
+        ok = ok && s > 1e-12;
+        float l = sqrt(s);
+        N[j][j] = l;
+        [[unroll]] for (int i = j + 1; i < NU; ++i) {
+            float t = N[i][j];
+            [[unroll]] for (int k = 0; k < j; ++k) t -= N[i][k] * N[j][k];
+            N[i][j] = t / l;
+        }
+    }
+    float s[11];
+    [[unroll]] for (int i = 0; i < NU; ++i) { float t = r[i]; [[unroll]] for (int k = 0; k < i; ++k) t -= N[i][k] * s[k]; s[i] = t / N[i][i]; }
+    [[unroll]] for (int i = NU - 1; i >= 0; --i) { float t = s[i]; [[unroll]] for (int k = i + 1; k < NU; ++k) t -= N[k][i] * s[k]; s[i] = t / N[i][i]; }
+    [[unroll]] for (int i = 0; i < NU; ++i) s[i] *= D[i];
+    float M[4][4] = float[4][4](float[4](1, 0, 0, 0), float[4](0, 1, 0, 0), float[4](0, 0, 1, 0), float[4](0, 0, 0, 1));
+    [[unroll]] for (int i = 0; i < 4; ++i) M[i][0] = s[i], M[i][1] = s[4 + i];
+    [[unroll]] for (int i = 0; i < 3; ++i) M[i][3] = s[8 + i];
+    [[unroll]] for (int i = 0; i < 4; ++i) [[unroll]] for (int j = 0; j < 4; ++j) ok = ok && abs(M[i][j]) < 1e4;
+    ok = ok && abs(M[0][0] - 1.0) < 0.5 && abs(M[1][1] - 1.0) < 0.5;   // a camera step, not a different camera
+    if (!ok) M = float[4][4](float[4](1, 0, 0, 0), float[4](0, 1, 0, 0), float[4](0, 0, 1, 0), float[4](0, 0, 0, 1));
+    // inverse (Gauss-Jordan with partial pivoting; the pivot row is swapped in by compare-and-swap, same pivot)
+    float A[4][8];
+    [[unroll]] for (int i = 0; i < 4; ++i) [[unroll]] for (int j = 0; j < 4; ++j) A[i][j] = M[i][j], A[i][4 + j] = i == j ? 1.0 : 0.0;
+    [[unroll]] for (int c = 0; c < 4; ++c) {
+        [[unroll]] for (int i = c + 1; i < 4; ++i)
+            if (abs(A[i][c]) > abs(A[c][c])) [[unroll]] for (int j = 0; j < 8; ++j) { float t = A[c][j]; A[c][j] = A[i][j]; A[i][j] = t; }
+        float d = A[c][c];
+        [[unroll]] for (int j = 0; j < 8; ++j) A[c][j] /= d;
+        [[unroll]] for (int i = 0; i < 4; ++i)
+            if (i != c) { float f = A[i][c]; [[unroll]] for (int j = 0; j < 8; ++j) A[i][j] -= f * A[c][j]; }
+    }
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) FBuf(p.m).v[i * 4 + j] = float(M[i][j]), FBuf(p.m).v[16 + i * 4 + j] = float(A[i][4 + j]);
+}

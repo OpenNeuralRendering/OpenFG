@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Convolution (1x1 / 3x3, stride 1, zero padding) on FP16 cooperative matrices with the operands built in registers
+// from the RDNA4 fragment layout (as OpenRR, OpenNR-Denoiser gpu/shaders/include/onr_frag.glsl, ours, commit
+// 3d36ea5): lane l, h = l / 16; A element e = row l % 16, column 8 h + e; B and the accumulator element e = row 8 h + e,
+// column l % 16. A lane reads 8 consecutive channels of one pixel (one 16-byte load) and 8 consecutive input channels
+// of one output (weights repacked by the host in that order).
+//
+// TR=1 (default): the transposed product out^T = W^T x^T (A = weights, B = pixels), so the accumulator holds 8
+// consecutive output channels of one pixel per lane (one 16-byte store; pool partners from lane l ^ 1, and the
+// accumulator is the next 1x1 conv's B operand as is: CHAIN). TR=0: A = pixels, B = weights.
+// A subgroup computes R rows x 16 pixels x NB blocks of 16 outputs, SG subgroups per workgroup.
+//
+// Numerics as ref conv(acc16=True): accumulator f16 from the bias; per tap (ky, kx outer) and block of 16 input
+// channels the 16 products go through one WMMA with the accumulator in f32 and the result is rounded to f16.
+// SEP: the products on their own and the f16 accumulation on VALU (closer to the reference, slower); ACC16: the
+// hardware f16-accumulator WMMA (faster, not the reference's rounding). docs/FASE6-GPU.md has the measurements.
+// Channels past I are zeros (input masked, weights padded), outputs past O are not stored: small convs (Cin 10, 18;
+// heads of 1..4 outputs) run here too.
+//
+// Defines:
+//   R, NB, SG   tile (rows per subgroup, output blocks per subgroup, subgroups per workgroup)
+//   VEC         I % 8 == 0: 16-byte input loads
+//   LDS=CP      3x3: the workgroup (16 px x SG*R rows) stages its input tile with the border in shared memory once,
+//               every fusion of loadA() applied there; CP = input channels padded to 16
+//   UPIN        input fusions: 1 up2() of a half-resolution tensor (DL2 *_hf; with LDS from a staged half-res
+//               tile), 2 upscale_ac(x) wrapped + skip (DL1 k_upscale + k_element_wise), 3 k_initial_merge (DL2),
+//               4 custom_upsample_hf + k_central_block (DL2, LDS only; also writes U for its own pixels)
+//   POOL        1 average ((a + b) + c) + d * 0.25 in f16, 2 max: 2x2 of the activated output to yp (R even)
+//   CHAIN=n     a second 1x1 conv with n output blocks on the activated output, in registers (DL1 decoder pairs)
+// gl_WorkGroupID.z = head z (DL2 bot1: own input channel offset, weights, outputs, act, residual scale).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "ofg_common.glsl"
+#include "ofg_central.glsl"
+#ifndef R
+#define R 2
+#endif
+#ifndef NB
+#define NB 2
+#endif
+#ifndef SG
+#define SG 4
+#endif
+#ifndef VEC
+#define VEC 1
+#endif
+#ifndef UPIN
+#define UPIN 0
+#endif
+#ifndef POOL
+#define POOL 0
+#endif
+// KEEP32: the accumulator stays in f32 between steps and only its first OR elements per lane are rounded to f16 in
+// place (TR: rows 0..OR-1 and 8..8+OR-1; with every output below OR the other rows are never read: DL2 heads)
+// K1CB: 1x1 conv with this many 16-channel input blocks as a constant (the loop unrolls, loads issue early)
+#ifndef K1CB
+#define K1CB 0
+#endif
+#ifndef KEEP32
+#define KEEP32 0
+#endif
+#ifndef OR
+#define OR 8
+#endif
+#if KEEP32
+#define ACCT MC
+#define ACCT_CV CVC
+#define ACCT_E(x) float(x)
+#define AH(x) float16_t(x)
+#else
+#define ACCT MH
+#define ACCT_CV CVH
+#define ACCT_E(x) (x)
+#define AH(x) (x)
+#endif
+#ifndef ACC16
+#define ACC16 0
+#endif
+// OFG_ACC32: the accumulator stays f32 for the whole sum (no f16 rounding per 16-channel step; KEEP32 kernels and the
+// CHAIN conv), rounded to f16 once in the epilogue. Not the DLL's rounding (OFG_ACC32=0 keeps that for the reference
+// checks), but closer to what an RTX outputs (kit 1080p f10: 64.9 -> 65.9 dB) and ~16 fewer VALU per WMMA. Default
+#ifndef OFG_ACC32
+#define OFG_ACC32 1
+#endif
+// SEP=1: products of each 16-channel step on their own WMMA (zero accumulator), the f16 accumulator updated on VALU
+// (f32 add, then RNE to f16: the reference's two roundings); SEP=2: the same, the add left free to contract
+#ifndef SEP
+#define SEP 0
+#endif
+// TR=1: the transposed product, out^T = W^T x^T (A = weights, B = pixels): the accumulator holds 8 consecutive output
+// channels of one pixel per lane, stored with one 16-byte write; pool partners come from lane l ^ 1
+#ifndef TR
+#define TR 0
+#endif
+// CHAIN=n (TR, 1x1 convs): a second 1x1 conv with n output blocks on the activated output of the first, kept in
+// registers (the TR accumulator is the next B operand element for element); NB = all output blocks of the first.
+// Only the second conv's output is stored (DL1 decoder d?a -> d?b).
+#ifndef CHAIN
+#define CHAIN 0
+#endif
+// KS=n (TR, no CHAIN; 1x1 with K1CB or 3x3 with LDS and no UPIN): split-K, the n subgroups of a workgroup share one
+// tile (R rows), subgroup s sums its contiguous 1/n of the (tap, input block) steps; the partial sums (f32) meet in
+// shared memory, subgroup 0 adds them in order (bias + s0 + s1 + ...) and runs the epilogue
+#ifndef KS
+#define KS 1
+#endif
+#if KS > 1
+#if !(K1CB || (LDS && UPIN == 0)) || CHAIN || !TR || SG != KS
+#error "KS: 1x1 K1CB or 3x3 LDS TR kernels, SG == KS"
+#endif
+shared float red[(KS - 1) * R * NB * 8 * 32];
+#define TROWS R
+#else
+#define TROWS (SG * R)
+#endif
+// LDS=CP (3x3 only): the workgroup is 16 px x SG*R rows; its input tile with the 1-pixel border (every fusion of
+// loadA applied once) goes to shared memory first, CP = input channels padded to 16, pixel stride CP + 8 halves
+// (against bank conflicts); the taps then read it. 0: every tap reads global memory.
+#ifndef LDS
+#define LDS 0
+#endif
+#if LDS
+#define LPS (LDS + 8)
+#define LROWS (TROWS + 2)
+shared uvec4 lds[LROWS * 18 * LPS / 8];
+#if UPIN == 1
+// the half-resolution input under the tile, loaded once; up2 then reads it from here
+#define HR (SG * R / 2 + 4)
+#define HW 13
+shared uvec4 ldh[HR * HW * LPS / 8];
+#endif
+#endif
+layout(local_size_x = 32 * SG) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U2Buf { uvec2 v[]; };
+
+layout(push_constant, scalar) uniform P {
+    uint64_t x, y, yp, w, b, r;
+    uint64_t s;        // UPIN 2: the skip tensor (H x W, ics channels); UPIN 3: e1
+    uint64_t s2;       // UPIN 3: e2
+    uint64_t w2, b2;   // CHAIN: packed weights and bias of the second conv
+    uint64_t o8, u8;   // UPIN 4: the stage-0 heads (H/2 x W/2 x 8) and U = up2(o8) (written)
+    int H, W;          // conv (output) size; with UPIN the input is H/2 x W/2
+    int I, ics, ico;   // input channels, channel stride and offset of the input tensor
+    int zic;           // input channel offset per head
+    int CB, OB, wz;    // 16-blocks of input / output channels, uvec4s of packed weights per head
+    int ocs, pcs, rcs, rmode, k;
+    ivec3 oco, O, act, rco;
+    vec3 scale;
+    int Hx, Wx;        // UPIN 2: size of the low-resolution input
+    float sy, sx;      // UPIN 2: align_corners scale (Hx - 1) / (2 Hx - 1) in f32; UPIN 3: sy = t
+    int act1;          // CHAIN: activation of the first conv
+} pc;
+
+// OFG_GFX11_EMU: RDNA3's wave32 WMMA run on plain arrays in its register layout, to check the OFG_GFX11 kernels on a GPU
+// that is not RDNA3 (slow; validation only). A element i = row l % 16, column i; B element i = row i, column l % 16;
+// accumulator element j = row 2 j + h, column l % 16. Each lane half takes A and B from the other half, so operands that
+// are not the same in both halves (which the hardware requires) give wrong output instead of passing by chance.
+#ifndef OFG_GFX11_EMU
+#define OFG_GFX11_EMU 0
+#endif
+#if OFG_GFX11_EMU
+#if SEP
+#error "OFG_GFX11_EMU: no SEP"
+#endif
+#define MA float16_t[16]
+#define MB float16_t[16]
+#define MC float[8]
+#define MH float16_t[8]
+float emu_row(float16_t a[16], float16_t b[16], uint j) {
+    uint l = gl_SubgroupInvocationID, src = 2u * j + (l >> 4) + ((l >> 4) ^ 1u) * 16u;
+    float s = 0.0;
+    [[unroll]] for (int k = 0; k < 8; ++k) {
+        f16vec2 x = unpackFloat2x16(subgroupShuffle(packFloat2x16(f16vec2(a[2 * k], a[2 * k + 1])), src));
+        f16vec2 y = unpackFloat2x16(subgroupShuffleXor(packFloat2x16(f16vec2(b[2 * k], b[2 * k + 1])), 16u));
+        s += float(x.x) * float(y.x) + float(x.y) * float(y.y);
+    }
+    return s;
+}
+float[8] emu_mma(float16_t a[16], float16_t b[16], float c[8]) {
+    float d[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) d[j] = c[j] + emu_row(a, b, j);
+    return d;
+}
+float16_t[8] emu_mma(float16_t a[16], float16_t b[16], float16_t c[8]) {
+    float16_t d[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) d[j] = float16_t(float(c[j]) + emu_row(a, b, j));
+    return d;
+}
+float[8] cvc(float16_t x[8]) { float d[8]; [[unroll]] for (int j = 0; j < 8; ++j) d[j] = float(x[j]); return d; }
+float[8] cvc(float x[8]) { return x; }
+float16_t[8] cvh(float x[8]) { float16_t d[8]; [[unroll]] for (int j = 0; j < 8; ++j) d[j] = float16_t(x[j]); return d; }
+float16_t[8] cvh(float16_t x[8]) { return x; }
+#define CVC(x) cvc(x)
+#define CVH(x) cvh(x)
+#define MMA(a, b, c) emu_mma(a, b, c)
+#else
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define CVC(x) MC(x)
+#define CVH(x) MH(x)
+#define MMA(a, b, c) coopMatMulAdd(a, b, c)
+#endif
+
+// Fragment moves for other layouts (TR only). OFG_GFX11: RX 7000 / RDNA 3.5, whose A and B hold 16 elements per lane,
+// the same in both lane halves (A element i = row l % 16, column i; B element i = row i, column l % 16), and whose
+// accumulator element j is row 2 j + h (OpenRR onr_frag.glsl, ours, measured on RX 7900 XTX). OFG_LDS_COPY: the
+// same moves through a 16x16 tile per subgroup in the LDS, right on any layout (the check of the call sites on RDNA4).
+// "Row order" t[8] = rows 8 h .. 8 h + 7 of column l % 16 (RDNA4's B and accumulator; A as its transpose).
+//   PUT_B(b, t) / PUT_A(a, t) / PUT_H(m, t): row order -> B / A of the transpose / f16 accumulator
+//   ROWS_H(t, m): f16 accumulator -> t (existing array)   CP_B(b, m): f16 accumulator -> B of the same matrix
+#ifndef OFG_GFX11
+#define OFG_GFX11 0
+#endif
+#ifndef OFG_LDS_COPY
+#define OFG_LDS_COPY 0
+#endif
+#define FRAGMV (OFG_GFX11 || OFG_LDS_COPY)
+#if FRAGMV && !TR
+#error "OFG_GFX11 / OFG_LDS_COPY: TR kernels only"
+#endif
+#if OFG_GFX11 && OFG_LDS_COPY
+#error "OFG_GFX11 or OFG_LDS_COPY, not both"
+#endif
+#if OFG_LDS_COPY
+shared float16_t fscr[SG * 256];
+#define FRB (256u * gl_SubgroupID)
+#define SG_SYNC() { subgroupMemoryBarrierShared(); subgroupBarrier(); }
+#define LDS_E(i) fscr[FRB + (8u * (gl_SubgroupInvocationID >> 4) + uint(i)) * 16u + (gl_SubgroupInvocationID & 15u)]
+#define PUT_T(t) { SG_SYNC(); [[unroll]] for (int i_ = 0; i_ < 8; ++i_) LDS_E(i_) = t[i_]; SG_SYNC(); }
+#define PUT_B(b, t) { PUT_T(t) coopMatLoad(b, fscr, FRB, 16u, gl_CooperativeMatrixLayoutRowMajor); }
+#define PUT_A(a, t) { PUT_T(t) coopMatLoad(a, fscr, FRB, 16u, gl_CooperativeMatrixLayoutColumnMajor); }
+#define PUT_H(m, t) { PUT_T(t) coopMatLoad(m, fscr, FRB, 16u, gl_CooperativeMatrixLayoutRowMajor); }
+#define ST_H(m) { SG_SYNC(); coopMatStore(m, fscr, FRB, 16u, gl_CooperativeMatrixLayoutRowMajor); SG_SYNC(); }
+#define ROWS_H(t, m) { ST_H(m) [[unroll]] for (int i_ = 0; i_ < 8; ++i_) t[i_] = LDS_E(i_); }
+#define CP_B(b, m) { ST_H(m) coopMatLoad(b, fscr, FRB, 16u, gl_CooperativeMatrixLayoutRowMajor); }
+#elif OFG_GFX11
+#define FRAG_HI ((gl_SubgroupInvocationID & 16u) != 0u)
+#define X16(v) unpackFloat2x16(subgroupShuffleXor(packFloat2x16(v), 16u))
+// rows (A: columns) 0..7 from half 0, 8..15 from half 1
+#define PUT_B(b, t) { [[unroll]] for (int q_ = 0; q_ < 4; ++q_) { \
+        f16vec2 m_ = f16vec2(t[2 * q_], t[2 * q_ + 1]), o_ = X16(m_); \
+        f16vec2 lo_ = FRAG_HI ? o_ : m_, up_ = FRAG_HI ? m_ : o_; \
+        b[2 * q_] = lo_.x, b[2 * q_ + 1] = lo_.y, b[8 + 2 * q_] = up_.x, b[9 + 2 * q_] = up_.y; } }
+#define PUT_A(a, t) PUT_B(a, t)
+// half 0 keeps its rows 0, 2 .. 6 and takes rows 1 .. 7 from half 1; half 1 keeps 9 .. 15 and takes 8 .. 14
+#define ROWS_H(t, m) { MH m_ = m; [[unroll]] for (int q_ = 0; q_ < 2; ++q_) { \
+        f16vec2 lo_ = f16vec2(m_[2 * q_], m_[2 * q_ + 1]), up_ = f16vec2(m_[4 + 2 * q_], m_[5 + 2 * q_]); \
+        f16vec2 r_ = X16(FRAG_HI ? lo_ : up_), kp_ = FRAG_HI ? up_ : lo_; \
+        f16vec2 ev_ = FRAG_HI ? r_ : kp_, od_ = FRAG_HI ? kp_ : r_; \
+        t[4 * q_] = ev_.x, t[4 * q_ + 1] = od_.x, t[4 * q_ + 2] = ev_.y, t[4 * q_ + 3] = od_.y; } }
+// the inverse of ROWS_H
+#define PUT_H(m, t) { [[unroll]] for (int q_ = 0; q_ < 2; ++q_) { \
+        f16vec2 ev_ = f16vec2(t[4 * q_], t[4 * q_ + 2]), od_ = f16vec2(t[4 * q_ + 1], t[4 * q_ + 3]); \
+        f16vec2 r_ = X16(FRAG_HI ? ev_ : od_), kp_ = FRAG_HI ? od_ : ev_; \
+        f16vec2 lo_ = FRAG_HI ? r_ : kp_, up_ = FRAG_HI ? kp_ : r_; \
+        m[2 * q_] = lo_.x, m[2 * q_ + 1] = lo_.y, m[4 + 2 * q_] = up_.x, m[5 + 2 * q_] = up_.y; } }
+// elements 2 k, 2 k + 1 are rows 4 k + h, 4 k + 2 + h; the other parity is lane l ^ 16's
+#define CP_B(b, h) { [[unroll]] for (int k_ = 0; k_ < 4; ++k_) { \
+        f16vec2 m_ = f16vec2(h[2 * k_], h[2 * k_ + 1]), o_ = X16(m_); \
+        f16vec2 ev_ = FRAG_HI ? o_ : m_, od_ = FRAG_HI ? m_ : o_; \
+        b[4 * k_] = ev_.x, b[4 * k_ + 1] = od_.x, b[4 * k_ + 2] = ev_.y, b[4 * k_ + 3] = od_.y; } }
+#endif
+#if FRAGMV
+#undef OR
+#define OR 8
+#endif
+
+void unpack8(uvec4 u, out float16_t v[8]) {
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        f16vec2 t = unpackFloat2x16(u[i]);
+        v[2 * i] = t.x, v[2 * i + 1] = t.y;
+    }
+}
+
+// 8 channels c.. of input pixel (yy, xx) of a tensor sized Hi x Wi (zeros outside the image and past I)
+void load8(int yy, int xx, int Hi, int Wi, int c, int coff, out float16_t v[8]) {
+    [[unroll]] for (int e = 0; e < 8; ++e) v[e] = float16_t(0.0);
+    if (yy < 0 || yy >= Hi || xx < 0 || xx >= Wi) return;
+    int base = (yy * Wi + xx) * pc.ics + coff;
+#if VEC
+    if (c < pc.I) unpack8(U4Buf(pc.x + uint64_t(base + c) * 2ul).v[0], v);
+#else
+    F16Buf xb = F16Buf(pc.x);
+    [[unroll]] for (int e = 0; e < 8; ++e)
+        if (c + e < pc.I) v[e] = xb.v[base + c + e];
+#endif
+}
+
+#if UPIN == 2
+// upac.comp axis(): align_corners=True
+void axis_ac(int d, int n, float sc, out int i0, out int i1, out float16_t w0, out float16_t w1) {
+    precise float f = float(d) * sc;
+    i0 = int(f);
+    precise float f1 = f + 1.0;
+    i1 = int(f1);
+    if (i1 >= n) i0 = i1 = n - 1;
+    precise float a = f - float(i0);
+    precise float b = (float(i0) - f) + 1.0;
+    w1 = float16_t(a);
+    w0 = float16_t(b);
+}
+#elif UPIN
+// up2.comp axis(): source rows/cols and f16 weights of output coordinate d of an input of size n
+void axis(int d, int n, out int i0, out int i1, out float16_t w0, out float16_t w1) {
+    precise float s = (float(d) - 0.5) * 0.5;
+    i0 = max(int(trunc(s)), 0);
+    precise float s1 = s + 1.0;
+    i1 = int(trunc(s1));
+    if (i1 >= n) i0 = i1 = n - 1;
+    if (s < 0.0) i0 = i1 = 0;
+    precise float a = s - float(i0);
+    precise float b = (float(i0) - s) + 1.0;
+    w1 = float16_t(a);
+    w0 = float16_t(b);
+}
+#endif
+
+void loadA(int yy, int xx, int c, int coff, out float16_t v[8]) {
+#if UPIN == 3
+    // DL2 k_initial_merge as the input: [e1 4 | e2 4 | e0 1 | t] (x = e0)
+    [[unroll]] for (int e = 0; e < 8; ++e) v[e] = float16_t(0.0);
+    if (yy < 0 || yy >= pc.H || xx < 0 || xx >= pc.W) return;
+    int p = yy * pc.W + xx;
+    if (c == 0) {
+        unpack8(uvec4(U2Buf(pc.s).v[p], U2Buf(pc.s2).v[p]), v);
+    } else if (c == 8) {
+        v[0] = F16Buf(pc.x).v[p];
+        v[1] = float16_t(pc.sy);
+    }
+#elif UPIN == 2
+    // DL1 decoder input: upscale_ac(x)[yy % 2Hx, xx % 2Wx] + skip[yy, xx] (k_upscale + k_element_wise)
+    [[unroll]] for (int e = 0; e < 8; ++e) v[e] = float16_t(0.0);
+    if (yy < 0 || yy >= pc.H || xx < 0 || xx >= pc.W) return;
+    int uy = yy % (2 * pc.Hx), ux = xx % (2 * pc.Wx), y0, y1, x0, x1;
+    float16_t wy0, wy1, wx0, wx1;
+    axis_ac(uy, pc.Hx, pc.sy, y0, y1, wy0, wy1);
+    axis_ac(ux, pc.Wx, pc.sx, x0, x1, wx0, wx1);
+    float16_t a[8], b[8], cc[8], d[8];
+    load8(y0, x0, pc.Hx, pc.Wx, c, coff, a);
+    load8(y0, x1, pc.Hx, pc.Wx, c, coff, b);
+    load8(y1, x0, pc.Hx, pc.Wx, c, coff, cc);
+    load8(y1, x1, pc.Hx, pc.Wx, c, coff, d);
+    uvec4 sk = U4Buf(pc.s + uint64_t((yy * pc.W + xx) * pc.ics + c) * 2ul).v[0];
+    float16_t sv[8];
+    unpack8(sk, sv);
+    [[unroll]] for (int e = 0; e < 8; ++e) {
+        precise float16_t top = wy0 * (wx0 * a[e] + wx1 * b[e]);
+        precise float16_t bot = wy1 * (wx0 * cc[e] + wx1 * d[e]);
+        precise float16_t u = top + bot;
+        precise float16_t q = u + sv[e];
+        v[e] = q;
+    }
+#elif UPIN
+    [[unroll]] for (int e = 0; e < 8; ++e) v[e] = float16_t(0.0);
+    if (yy < 0 || yy >= pc.H || xx < 0 || xx >= pc.W) return;
+    int Hi = pc.H / 2, Wi = pc.W / 2, y0, y1, x0, x1;
+    float16_t wy0, wy1, wx0, wx1;
+    axis(yy, Hi, y0, y1, wy0, wy1);
+    axis(xx, Wi, x0, x1, wx0, wx1);
+    float16_t a[8], b[8], cc[8], d[8];
+    load8(y0, x0, Hi, Wi, c, coff, a);
+    load8(y0, x1, Hi, Wi, c, coff, b);
+    load8(y1, x0, Hi, Wi, c, coff, cc);
+    load8(y1, x1, Hi, Wi, c, coff, d);
+    [[unroll]] for (int e = 0; e < 8; ++e) {
+        precise float16_t top = wy0 * (wx0 * a[e] + wx1 * b[e]);
+        precise float16_t bot = wy1 * (wx0 * cc[e] + wx1 * d[e]);
+        precise float16_t s = top + bot;
+        v[e] = s;
+    }
+#else
+    load8(yy, xx, pc.H, pc.W, c, coff, v);
+#endif
+}
+
+void main() {
+    uint l = gl_SubgroupInvocationID, m = l & 15u, hh = l >> 4;
+    int z = int(gl_WorkGroupID.z);
+    int coff = pc.ico + z * pc.zic;
+#if LDS
+    int TW = (pc.W + 15) / 16, band = int(gl_WorkGroupID.x) / TW;
+#if KS > 1
+    int ks = int(gl_SubgroupID);
+    int x0 = (int(gl_WorkGroupID.x) % TW) * 16, yb0 = band * R, y0 = yb0;
+#else
+    int x0 = (int(gl_WorkGroupID.x) % TW) * 16, yb0 = band * SG * R, y0 = yb0 + int(gl_SubgroupID) * R;
+#endif
+    int ob0 = int(gl_WorkGroupID.y) * NB, pad = 1;
+#if UPIN == 1
+    {
+        int Hi = pc.H / 2, Wi = pc.W / 2, hy0 = yb0 / 2 - 1, hx0 = x0 / 2 - 1;
+        for (int i = int(gl_LocalInvocationIndex); i < HR * HW * (LDS / 8); i += 32 * SG) {
+            int hp = i / (LDS / 8), c8 = i % (LDS / 8);
+            float16_t v[8];
+            load8(hy0 + hp / HW, hx0 + hp % HW, Hi, Wi, c8 * 8, coff, v);
+            ldh[hp * (LPS / 8) + c8] = uvec4(packFloat2x16(f16vec2(v[0], v[1])), packFloat2x16(f16vec2(v[2], v[3])),
+                                             packFloat2x16(f16vec2(v[4], v[5])), packFloat2x16(f16vec2(v[6], v[7])));
+        }
+        barrier();
+        for (int i = int(gl_LocalInvocationIndex); i < LROWS * 18 * (LDS / 8); i += 32 * SG) {
+            int px = i / (LDS / 8), c8 = i % (LDS / 8), yy = yb0 + px / 18 - 1, xx = x0 + px % 18 - 1;
+            float16_t v[8];
+            [[unroll]] for (int e = 0; e < 8; ++e) v[e] = float16_t(0.0);
+            if (yy >= 0 && yy < pc.H && xx >= 0 && xx < pc.W) {
+                int ya, yb, xa, xb;
+                float16_t wy0, wy1, wx0, wx1;
+                axis(yy, Hi, ya, yb, wy0, wy1);
+                axis(xx, Wi, xa, xb, wx0, wx1);
+                ya -= hy0, yb -= hy0, xa -= hx0, xb -= hx0;
+                float16_t a[8], b[8], cc[8], d[8];
+                unpack8(ldh[(ya * HW + xa) * (LPS / 8) + c8], a);
+                unpack8(ldh[(ya * HW + xb) * (LPS / 8) + c8], b);
+                unpack8(ldh[(yb * HW + xa) * (LPS / 8) + c8], cc);
+                unpack8(ldh[(yb * HW + xb) * (LPS / 8) + c8], d);
+                [[unroll]] for (int e = 0; e < 8; ++e) {
+                    precise float16_t top = wy0 * (wx0 * a[e] + wx1 * b[e]);
+                    precise float16_t bot = wy1 * (wx0 * cc[e] + wx1 * d[e]);
+                    precise float16_t q = top + bot;
+                    v[e] = q;
+                }
+            }
+            lds[(px * LPS + c8 * 8) / 8] = uvec4(packFloat2x16(f16vec2(v[0], v[1])), packFloat2x16(f16vec2(v[2], v[3])),
+                                                 packFloat2x16(f16vec2(v[4], v[5])), packFloat2x16(f16vec2(v[6], v[7])));
+        }
+    }
+#elif UPIN == 4
+    for (int px = int(gl_LocalInvocationIndex); px < LROWS * 18; px += 32 * SG) {
+        int ry = px / 18, rx = px % 18, yy = yb0 + ry - 1, xx = x0 + rx - 1;
+        uvec4 q[LDS / 8];
+        [[unroll]] for (int i = 0; i < LDS / 8; ++i) q[i] = uvec4(0u);
+        if (yy >= 0 && yy < pc.H && xx >= 0 && xx < pc.W) {
+            float16_t ch[18], u[8];
+            central_px(F16Buf(pc.x), F16Buf(pc.s), F16Buf(pc.s2), F16Buf(pc.o8), pc.H, pc.W, pc.sy, yy, xx, ch, u);
+            q[0] = uvec4(packFloat2x16(f16vec2(ch[0], ch[1])), packFloat2x16(f16vec2(ch[2], ch[3])), packFloat2x16(f16vec2(ch[4], ch[5])), packFloat2x16(f16vec2(ch[6], ch[7])));
+            q[1] = uvec4(packFloat2x16(f16vec2(ch[8], ch[9])), packFloat2x16(f16vec2(ch[10], ch[11])), packFloat2x16(f16vec2(ch[12], ch[13])), packFloat2x16(f16vec2(ch[14], ch[15])));
+            q[2] = uvec4(packFloat2x16(f16vec2(ch[16], ch[17])), 0u, 0u, 0u);
+            if (ry >= 1 && ry <= SG * R && rx >= 1 && rx <= 16)
+                U4Buf(pc.u8).v[yy * pc.W + xx] = uvec4(packFloat2x16(f16vec2(u[0], u[1])), packFloat2x16(f16vec2(u[2], u[3])),
+                                                       packFloat2x16(f16vec2(u[4], u[5])), packFloat2x16(f16vec2(u[6], u[7])));
+        }
+        [[unroll]] for (int i = 0; i < LDS / 8; ++i) lds[(px * LPS + i * 8) / 8] = q[i];
+    }
+#else
+    for (int i = int(gl_LocalInvocationIndex); i < LROWS * 18 * (LDS / 8); i += 32 * SG) {
+        int px = i / (LDS / 8), c8 = i % (LDS / 8), ry = px / 18, rx = px % 18;
+        float16_t v[8];
+        loadA(yb0 + ry - 1, x0 + rx - 1, c8 * 8, coff, v);
+        lds[(px * LPS + c8 * 8) / 8] = uvec4(packFloat2x16(f16vec2(v[0], v[1])), packFloat2x16(f16vec2(v[2], v[3])),
+                                             packFloat2x16(f16vec2(v[4], v[5])), packFloat2x16(f16vec2(v[6], v[7])));
+    }
+#endif
+    barrier();
+    if (y0 >= pc.H) return;
+#else
+    int TW = (pc.W + 15) / 16, TH = (pc.H + R - 1) / R;
+#if KS > 1
+    int tile = int(gl_WorkGroupID.x), ks = int(gl_SubgroupID);
+#else
+    int tile = int(gl_WorkGroupID.x) * SG + int(gl_SubgroupID);
+#endif
+    if (tile >= TW * TH) return;
+    int y0 = (tile / TW) * R, x0 = (tile % TW) * 16, ob0 = int(gl_WorkGroupID.y) * NB, pad = pc.k / 2;
+#endif
+    U4Buf wq = U4Buf(pc.w + uint64_t(z * pc.wz) * 16ul);
+    F16Buf bias = F16Buf(pc.b);
+
+    ACCT acc[R][NB];
+    [[unroll]] for (int j = 0; j < NB; ++j) {
+#if TR
+        float16_t bv[8];
+        unpack8(U4Buf(pc.b + uint64_t((z * pc.OB + ob0 + j) * 16 + 8 * int(hh)) * 2ul).v[0], bv);
+#if KS > 1
+        if (ks != 0) [[unroll]] for (int e = 0; e < 8; ++e) bv[e] = float16_t(0.0);
+#endif
+#if FRAGMV
+        MH bh;
+        PUT_H(bh, bv);
+        [[unroll]] for (int r = 0; r < R; ++r) acc[r][j] = ACCT_CV(bh);
+#else
+        [[unroll]] for (int r = 0; r < R; ++r)
+            [[unroll]] for (int e = 0; e < 8; ++e) acc[r][j][e] = ACCT_E(bv[e]);
+#endif
+#else
+        float16_t bv = bias.v[(z * pc.OB + ob0 + j) * 16 + int(m)];
+        [[unroll]] for (int r = 0; r < R; ++r)
+            [[unroll]] for (int e = 0; e < 8; ++e) acc[r][j][e] = ACCT_E(bv);
+#endif
+    }
+#if LDS
+#define KK 3
+#define NCB (LDS / 16)
+#elif K1CB
+#define KK 1
+#define NCB K1CB
+#else
+#define KK pc.k
+#define NCB pc.CB
+#endif
+#if KS > 1
+#define NST (KK * KK * NCB / KS)
+    [[unroll]] for (int st = 0; st < NST; ++st) {
+                int g = ks * NST + st, tap = g / NCB, cb = g % NCB, ky = tap / KK, kx = tap % KK;
+#else
+    int tap = 0;
+    for (int ky = 0; ky < KK; ++ky)
+        for (int kx = 0; kx < KK; ++kx, ++tap)
+            for (int cb = 0; cb < NCB; ++cb) {
+#endif
+#if TR
+                MB a[R];
+#else
+                MA a[R];
+#endif
+                [[unroll]] for (int r = 0; r < R; ++r) {
+                    float16_t v[8];
+#if OFG_GFX11 && LDS
+                    // RDNA3's B holds the whole column: both 8-channel halves of pixel m straight from the tile
+                    int li = (((y0 - yb0) + r + ky) * 18 + int(m) + kx) * (LPS / 8) + cb * 2;
+                    float16_t v1[8];
+                    unpack8(lds[li], v), unpack8(lds[li + 1], v1);
+                    [[unroll]] for (int e = 0; e < 8; ++e) a[r][e] = v[e], a[r][8 + e] = v1[e];
+#else
+#if LDS
+                    unpack8(lds[(((y0 - yb0) + r + ky) * 18 + int(m) + kx) * (LPS / 8) + cb * 2 + int(hh)], v);
+#else
+                    loadA(y0 + r + ky - pad, x0 + int(m) + kx - pad, cb * 16 + 8 * int(hh), coff, v);
+#endif
+#if FRAGMV
+                    PUT_B(a[r], v);
+#else
+                    [[unroll]] for (int e = 0; e < 8; ++e) a[r][e] = v[e];
+#endif
+#endif
+                }
+                int wb = ((tap * pc.CB + cb) * pc.OB + ob0) * 32 + int(l);
+                [[unroll]] for (int j = 0; j < NB; ++j) {
+#if TR
+                    MA bm;
+#else
+                    MB bm;
+#endif
+                    float16_t v[8];
+#if OFG_GFX11
+                    // RDNA3's A holds the whole row (output l % 16): lanes m's and 16 + m's packed halves, two loads
+                    float16_t v1[8];
+                    unpack8(wq.v[wb - int(l) + j * 32 + int(m)], v), unpack8(wq.v[wb - int(l) + j * 32 + 16 + int(m)], v1);
+                    [[unroll]] for (int e = 0; e < 8; ++e) bm[e] = v[e], bm[8 + e] = v1[e];
+#else
+                    unpack8(wq.v[wb + j * 32], v);
+#if FRAGMV
+                    PUT_A(bm, v);
+#else
+                    [[unroll]] for (int e = 0; e < 8; ++e) bm[e] = v[e];
+#endif
+#endif
+                    [[unroll]] for (int r = 0; r < R; ++r) {
+#if TR
+#define MUL(acc) MMA(bm, a[r], acc)
+#else
+#define MUL(acc) MMA(a[r], bm, acc)
+#endif
+#if KEEP32
+                        acc[r][j] = MUL(acc[r][j]);
+#if !OFG_ACC32
+                        [[unroll]] for (int e = 0; e < OR; ++e) acc[r][j][e] = float(float16_t(acc[r][j][e]));
+#endif
+#elif ACC16
+                        acc[r][j] = MUL(acc[r][j]);
+#elif SEP
+                        // the 16 products alone (no dependency between steps), then acc = f16(f32(acc) + sum) on VALU
+                        MC f = MUL(MC(0.0));
+                        [[unroll]] for (int e = 0; e < 8; ++e) {
+#if SEP == 1
+                            precise float t = float(acc[r][j][e]) + f[e];
+#else
+                            float t = float(acc[r][j][e]) + f[e];
+#endif
+                            acc[r][j][e] = float16_t(t);
+                        }
+#else
+                        MC f = CVC(acc[r][j]);
+                        f = MUL(f);
+                        acc[r][j] = CVH(f);
+#endif
+                    }
+                }
+            }
+
+#if KS > 1
+    // partial sums of subgroups 1.. to shared memory; subgroup 0 adds them in order (bias + s0 + s1 + ...)
+    if (ks != 0)
+        [[unroll]] for (int r = 0; r < R; ++r)
+            [[unroll]] for (int j = 0; j < NB; ++j)
+                [[unroll]] for (int e = 0; e < 8; ++e) red[((((ks - 1) * R + r) * NB + j) * 8 + e) * 32 + int(l)] = acc[r][j][e];
+    barrier();
+    if (ks != 0) return;
+    [[unroll]] for (int s_ = 1; s_ < KS; ++s_)
+        [[unroll]] for (int r = 0; r < R; ++r)
+            [[unroll]] for (int j = 0; j < NB; ++j)
+                [[unroll]] for (int e = 0; e < 8; ++e) acc[r][j][e] += red[((((s_ - 1) * R + r) * NB + j) * 8 + e) * 32 + int(l)];
+#endif
+#if CHAIN
+#if OFG_ACC32
+#define ACC2T MC
+#define ACC2_CV CVC
+#define ACC2_E(x) float(x)
+#define A2H(x) float16_t(x)
+#else
+#define ACC2T MH
+#define ACC2_CV CVH
+#define ACC2_E(x) (x)
+#define A2H(x) (x)
+#endif
+    ACC2T acc2[R][CHAIN];
+    [[unroll]] for (int j = 0; j < CHAIN; ++j) {
+        float16_t bv[8];
+        unpack8(U4Buf(pc.b2 + uint64_t(j * 16 + 8 * int(hh)) * 2ul).v[0], bv);
+#if FRAGMV
+        MH bh;
+        PUT_H(bh, bv);
+        [[unroll]] for (int r = 0; r < R; ++r) acc2[r][j] = ACC2_CV(bh);
+#else
+        [[unroll]] for (int r = 0; r < R; ++r)
+            [[unroll]] for (int e = 0; e < 8; ++e) acc2[r][j][e] = ACC2_E(bv[e]);
+#endif
+    }
+    MB ya[R][NB];
+    [[unroll]] for (int r = 0; r < R; ++r)
+        [[unroll]] for (int j = 0; j < NB; ++j) {
+#if FRAGMV
+            // activation element by element in the accumulator's own layout, then accumulator -> B
+            MH t;
+            [[unroll]] for (int e = 0; e < 8; ++e) t[e] = act(AH(acc[r][j][e]), pc.act1);
+            CP_B(ya[r][j], t);
+#else
+            [[unroll]] for (int e = 0; e < 8; ++e) ya[r][j][e] = act(AH(acc[r][j][e]), pc.act1);
+#endif
+        }
+    U4Buf wq2 = U4Buf(pc.w2);
+    [[unroll]] for (int cb = 0; cb < NB; ++cb)
+        [[unroll]] for (int j = 0; j < CHAIN; ++j) {
+            MA bm;
+            float16_t v[8];
+#if OFG_GFX11
+            float16_t v1[8];
+            unpack8(wq2.v[(cb * CHAIN + j) * 32 + int(m)], v), unpack8(wq2.v[(cb * CHAIN + j) * 32 + 16 + int(m)], v1);
+            [[unroll]] for (int e = 0; e < 8; ++e) bm[e] = v[e], bm[8 + e] = v1[e];
+#else
+            unpack8(wq2.v[(cb * CHAIN + j) * 32 + int(l)], v);
+#if FRAGMV
+            PUT_A(bm, v);
+#else
+            [[unroll]] for (int e = 0; e < 8; ++e) bm[e] = v[e];
+#endif
+#endif
+            [[unroll]] for (int r = 0; r < R; ++r) {
+#if OFG_ACC32
+                acc2[r][j] = MMA(bm, ya[r][cb], acc2[r][j]);
+#else
+                MC f = CVC(acc2[r][j]);
+                f = MMA(bm, ya[r][cb], f);
+                acc2[r][j] = CVH(f);
+#endif
+            }
+        }
+#define ENB CHAIN
+#if FRAGMV
+    float16_t er[R][ENB][8];
+    [[unroll]] for (int r = 0; r < R; ++r)
+        [[unroll]] for (int j = 0; j < ENB; ++j) { MH t_ = CVH(acc2[r][j]); ROWS_H(er[r][j], t_); }
+#define EACC(r, j, e) er[r][j][e]
+#else
+#define EACC(r, j, e) A2H(acc2[r][j][e])
+#endif
+#else
+#define ENB NB
+#if FRAGMV
+    float16_t er[R][ENB][8];
+    [[unroll]] for (int r = 0; r < R; ++r)
+        [[unroll]] for (int j = 0; j < ENB; ++j) {
+            MH t = CVH(acc[r][j]);   // KEEP32 already rounded every element to f16: exact
+            ROWS_H(er[r][j], t);
+        }
+#define EACC(r, j, e) er[r][j][e]
+#else
+#define EACC(r, j, e) AH(acc[r][j][e])
+#endif
+#endif
+    int Oz = pc.O[z], oc = pc.oco[z], md = pc.act[z], rc = pc.rco[z];
+    float16_t sc = float16_t(pc.scale[z]);
+    F16Buf yb = F16Buf(pc.y), pb = F16Buf(pc.yp), rb = F16Buf(pc.r);
+#if TR
+    // lane: pixel x0 + m of each row, channels o0 .. o0 + 7
+    [[unroll]] for (int j = 0; j < ENB; ++j) {
+        int o0 = (ob0 + j) * 16 + 8 * int(hh), xx = x0 + int(m);
+        bool full = o0 + 8 <= Oz;
+        float16_t v[R][8];
+        [[unroll]] for (int r = 0; r < R; ++r) {
+            int yy = y0 + r, p = yy * pc.W + xx;
+            bool in_ = yy < pc.H && xx < pc.W;
+            float16_t rv[8];
+            [[unroll]] for (int e = 0; e < 8; ++e) rv[e] = float16_t(0.0);
+            if (in_ && pc.rmode != 0) {
+                int ri = p * pc.rcs + rc + o0;
+                if (full && ri % 8 == 0) unpack8(U4Buf(pc.r + uint64_t(ri) * 2ul).v[0], rv);
+                else [[unroll]] for (int e = 0; e < 8; ++e) if (o0 + e < Oz) rv[e] = rb.v[ri + e];
+            }
+            [[unroll]] for (int e = 0; e < 8; ++e) {
+                precise float16_t t = act(EACC(r, j, e), md);
+                if (pc.rmode == 1) t = t + rv[e];
+                else if (pc.rmode == 2) {
+                    precise float16_t sr = sc * rv[e];
+                    t = t + sr;
+                }
+                v[r][e] = t;
+            }
+            if (in_ && pc.y != 0ul) {
+                int yi = p * pc.ocs + oc + o0;
+                if (full && yi % 8 == 0)
+                    U4Buf(pc.y + uint64_t(yi) * 2ul).v[0] = uvec4(packFloat2x16(f16vec2(v[r][0], v[r][1])), packFloat2x16(f16vec2(v[r][2], v[r][3])),
+                                                                 packFloat2x16(f16vec2(v[r][4], v[r][5])), packFloat2x16(f16vec2(v[r][6], v[r][7])));
+                else [[unroll]] for (int e = 0; e < 8; ++e) if (o0 + e < Oz) yb.v[yi + e] = v[r][e];
+            }
+        }
+#if POOL
+        int Ho = pc.H / 2, Wo = pc.W / 2;
+        [[unroll]] for (int r = 0; r < R; r += 2) {
+            float16_t q[8];
+            [[unroll]] for (int e = 0; e < 8; e += 2) {
+                f16vec2 a = f16vec2(v[r][e], v[r][e + 1]), c = f16vec2(v[r + 1][e], v[r + 1][e + 1]);
+                f16vec2 b = unpackFloat2x16(subgroupShuffleXor(packFloat2x16(a), 1u));
+                f16vec2 d = unpackFloat2x16(subgroupShuffleXor(packFloat2x16(c), 1u));
+#if POOL == 1
+                precise f16vec2 s2 = ((a + b) + c) + d;
+                precise f16vec2 q2 = s2 * float16_t(0.25);
+#else
+                f16vec2 q2 = max(max(a, b), max(c, d));
+#endif
+                q[e] = q2.x, q[e + 1] = q2.y;
+            }
+            int py = (y0 + r) / 2, px = xx / 2;
+            if ((m & 1u) == 0u && py < Ho && px < Wo) {
+                int yi = (py * Wo + px) * pc.pcs + oc + o0;
+                if (full && yi % 8 == 0)
+                    U4Buf(pc.yp + uint64_t(yi) * 2ul).v[0] = uvec4(packFloat2x16(f16vec2(q[0], q[1])), packFloat2x16(f16vec2(q[2], q[3])),
+                                                                  packFloat2x16(f16vec2(q[4], q[5])), packFloat2x16(f16vec2(q[6], q[7])));
+                else [[unroll]] for (int e = 0; e < 8; ++e) if (o0 + e < Oz) pb.v[yi + e] = q[e];
+            }
+        }
+#endif
+    }
+#else
+    [[unroll]] for (int j = 0; j < NB; ++j) {
+        int o = (ob0 + j) * 16 + int(m);
+        if (o >= Oz) continue;
+        float16_t v[R][8];
+        [[unroll]] for (int r = 0; r < R; ++r) {
+            int yy = y0 + r;
+            [[unroll]] for (int e = 0; e < 8; ++e) {
+                int xx = x0 + 8 * int(hh) + e, p = yy * pc.W + xx;
+                precise float16_t t = act(AH(acc[r][j][e]), md);
+                bool in_ = yy < pc.H && xx < pc.W;
+                if (in_ && pc.rmode == 1) t = t + rb.v[p * pc.rcs + rc + o];
+                else if (in_ && pc.rmode == 2) {
+                    precise float16_t sr = sc * rb.v[p * pc.rcs + rc + o];
+                    t = t + sr;
+                }
+                v[r][e] = t;
+                if (in_ && pc.y != 0ul) yb.v[p * pc.ocs + oc + o] = t;
+            }
+        }
+#if POOL
+        int Ho = pc.H / 2, Wo = pc.W / 2;
+        [[unroll]] for (int r = 0; r < R; r += 2)
+            [[unroll]] for (int e = 0; e < 8; e += 2) {
+                int py = (y0 + r) / 2, px = (x0 + 8 * int(hh) + e) / 2;
+                if (py >= Ho || px >= Wo) continue;
+#if POOL == 1
+                precise float16_t s = ((v[r][e] + v[r][e + 1]) + v[r + 1][e]) + v[r + 1][e + 1];
+                precise float16_t q = s * float16_t(0.25);
+#else
+                float16_t q = max(max(v[r][e], v[r][e + 1]), max(v[r + 1][e], v[r + 1][e + 1]));
+#endif
+                pb.v[(py * Wo + px) * pc.pcs + oc + o] = q;
+            }
+#endif
+    }
+#endif
+}

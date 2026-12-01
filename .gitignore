@@ -1,0 +1,14 @@
+out/
+third_party/
+*.bin
+*.raw
+*.npy
+*.npz
+*.zip
+__pycache__/
+*.ptx
+*.cubin
+gpu/build/
+gpu/build*/
+gpu_fg/build*/
+runtime/build*/
