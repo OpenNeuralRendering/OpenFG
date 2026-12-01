@@ -624,7 +624,7 @@ bool start(const onr_asi::Host& host) {
         log("this OptiScaler has OpenFG built in: the plugin stays off");
         return false;
     }
-        if (host.kind == onr_asi::HostKind::Unknown) {
+    if (host.kind == onr_asi::HostKind::Unknown) {
         log("no OptiScaler NGX exports: the plugin stays off");
         return false;
     }
