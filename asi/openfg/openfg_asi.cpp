@@ -624,10 +624,11 @@ bool start(const onr_asi::Host& host) {
         log("this OptiScaler has OpenFG built in: the plugin stays off");
         return false;
     }
-    if (host.kind == onr_asi::HostKind::Unknown) {
+        if (host.kind == onr_asi::HostKind::Unknown) {
         log("no OptiScaler NGX exports: the plugin stays off");
         return false;
-        
+    }
+
     // OptiScaler 10 (provider API) is not a host this plugin has been tested with: in a game here every launch died
     // inside Streamline's DLSS-G init with a call through a null pointer (RIP = 0), before CreateFeature reached us.
     // Stand down by default so the game keeps OptiScaler's own frame generation; AllowOptiScaler10 forces it for
@@ -637,7 +638,7 @@ bool start(const onr_asi::Host& host) {
             "([OpenFG] AllowOptiScaler10=true forces it)", host.version.c_str());
         return false;
     }
-    }
+
     if (!g_cfg.enabled) {
         log("[OpenFG] Enabled=false: off");
         return false;
