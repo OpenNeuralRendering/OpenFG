@@ -627,6 +627,16 @@ bool start(const onr_asi::Host& host) {
     if (host.kind == onr_asi::HostKind::Unknown) {
         log("no OptiScaler NGX exports: the plugin stays off");
         return false;
+        
+    // OptiScaler 10 (provider API) is not a host this plugin has been tested with: in a game here every launch died
+    // inside Streamline's DLSS-G init with a call through a null pointer (RIP = 0), before CreateFeature reached us.
+    // Stand down by default so the game keeps OptiScaler's own frame generation; AllowOptiScaler10 forces it for
+    // testing.
+    if (host.kind == onr_asi::HostKind::OfficialProviders && !onr_asi::ini_bool("OpenFG", "AllowOptiScaler10", false)) {
+        log("OptiScaler %s (provider API) is not tested yet: staying off, OptiScaler's frame generation runs "
+            "([OpenFG] AllowOptiScaler10=true forces it)", host.version.c_str());
+        return false;
+    }
     }
     if (!g_cfg.enabled) {
         log("[OpenFG] Enabled=false: off");
@@ -658,6 +668,9 @@ constexpr const char* kDefaultIni =
     "[OpenFG]\r\n"
     "; false = the game's DLSS Frame Generation goes to OptiScaler as before\r\n"
     "Enabled=true\r\n"
+    "; OptiScaler 10 (provider API) crashes in DLSS-G init with this plugin (0xC0000005, RIP = 0); only force it for\r\n"
+    "; testing\r\n"
+    "AllowOptiScaler10=false\r\n"
     "; C = FG Lite (default, cheapest), A = better quality, ~4x the cost per generated frame\r\n"
     "Preset=C\r\n"
     "; most generated frames per real one offered to the game: 1 (2X) or 2 (3X); the game reads it when it sets up frame\r\n"
