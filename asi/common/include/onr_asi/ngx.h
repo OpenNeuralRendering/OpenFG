@@ -88,6 +88,9 @@ using PfnInitExt = Result(__cdecl*)(unsigned long long app_id, const wchar_t* da
                                     int sdk_version, const FeatureCommonInfo* info);
 using PfnInitProject = Result(__cdecl*)(const char* project_id, int engine, const char* engine_version, const wchar_t* data_path,
                                         ID3D12Device* device, const FeatureCommonInfo* info, int sdk_version);
+// OptiScaler's extra NVSDK_NGX_D3D12_Init_ProjectID export (not in NVIDIA's SDK) puts the SDK version before the info.
+using PfnInitProjectId = Result(__cdecl*)(const char* project_id, int engine, const char* engine_version, const wchar_t* data_path,
+                                          ID3D12Device* device, int sdk_version, const FeatureCommonInfo* info);
 using PfnCreate = Result(__cdecl*)(ID3D12GraphicsCommandList* list, int feature, Parameter* params, Handle** handle);
 using PfnEvaluate = Result(__cdecl*)(ID3D12GraphicsCommandList* list, const Handle* handle, Parameter* params, void* callback);
 using PfnRelease = Result(__cdecl*)(Handle* handle);
