@@ -74,7 +74,8 @@ NgxStats g_stats;
 
 ngx::PfnInit o_init = nullptr;
 ngx::PfnInitExt o_init_ext = nullptr;
-ngx::PfnInitProject o_init_project = nullptr, o_init_project2 = nullptr;
+ngx::PfnInitProject o_init_project = nullptr;
+ngx::PfnInitProjectId o_init_project2 = nullptr;
 ngx::PfnCreate o_create = nullptr;
 ngx::PfnEvaluate o_evaluate = nullptr, o_evaluate_c = nullptr;
 ngx::PfnRelease o_release = nullptr;
@@ -110,11 +111,13 @@ ngx::Result __cdecl hk_init_project(const char* id, int engine, const char* ev, 
     return o_init_project(id, engine, ev, path, dev, info, ver);
 }
 
+// OptiScaler's own Init_ProjectID export passes the SDK version before the feature
+// info (Init_with_ProjectID is the other way around), so it needs a signature of its own.
 ngx::Result __cdecl hk_init_project2(const char* id, int engine, const char* ev, const wchar_t* path, ID3D12Device* dev,
-                                     const ngx::FeatureCommonInfo* info, int ver) {
+                                     int ver, const ngx::FeatureCommonInfo* info) {
     note_init(path, dev, info);
     g_init.engine = engine;
-    return o_init_project2(id, engine, ev, path, dev, info, ver);
+    return o_init_project2(id, engine, ev, path, dev, ver, info);
 }
 
 ngx::Result __cdecl hk_create(ID3D12GraphicsCommandList* list, int feature, ngx::Parameter* params, ngx::Handle** out) {
