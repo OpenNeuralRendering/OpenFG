@@ -55,7 +55,7 @@ Streamline paces 2X and 3X. The options are in the Insert menu and in `[FrameGen
 ### As a plugin for the official OptiScaler
 
 `OpenFG.asi` works with the official OptiScaler (tested with 0.9.5), up to 3X. In our fork the plugin turns itself off,
-because OpenFG is already built in. File names may still change before the first release.
+because OpenFG is already built in.
 
 1. Next to OptiScaler: the `openfg\` folder and `OpenFG.ini` (optional; the plugin writes one with the defaults).
 2. In OptiScaler's `plugins\` folder: `OpenFG.asi`.

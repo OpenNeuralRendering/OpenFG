@@ -57,7 +57,7 @@ FGOutput=openfg
 ### 作为官方 OptiScaler 的插件
 
 `OpenFG.asi` 可用于官方原版 OptiScaler（已在 0.9.5 上测试），最高 3X。在我们的分支里插件会自动关闭，因为 OpenFG
-已经内置。首次发布前文件名可能还会变化。
+已经内置。
 
 1. 放在 OptiScaler 旁边：`openfg\` 文件夹和 `OpenFG.ini`（可选；插件会写入一个默认配置）。
 2. 放进 OptiScaler 的 `plugins\` 文件夹：`OpenFG.asi`。

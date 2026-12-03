@@ -55,7 +55,7 @@ Streamline do jogo dá o ritmo do 2X e do 3X. As opções ficam no menu do Inser
 ### Como plugin do OptiScaler oficial
 
 O `OpenFG.asi` funciona com o OptiScaler oficial (testado com o 0.9.5), até 3X. No nosso fork o plugin se desliga
-sozinho, porque o OpenFG já vem embutido. Os nomes de arquivo ainda podem mudar antes do primeiro lançamento.
+sozinho, porque o OpenFG já vem embutido.
 
 1. Ao lado do OptiScaler: a pasta `openfg\` e o `OpenFG.ini` (opcional; o plugin escreve um com os padrões).
 2. Na pasta `plugins\` do OptiScaler: `OpenFG.asi`.
