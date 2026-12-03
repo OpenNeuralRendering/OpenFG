@@ -231,6 +231,7 @@ static T fn(HMODULE m, const char* name) {
 }
 
 int main(int argc, char** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // a missing DLL fails the run, no dialog
     if (argc < 8) {
         fprintf(stderr, "usage: see asi_host.cpp\n");
         return 2;

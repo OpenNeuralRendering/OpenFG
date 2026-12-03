@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 OpenNR
-// onr_asi_test <test dir>: the sample plugin on the fake official host (hooks mode: its feature, declines, other
-// features, hand-over on failure and on turning off) and on the fake fork host (stays off, everything reaches the host).
+// onr_asi_test <test dir>: the sample plugin on the fake official host (hooks mode: the Init exports, its feature,
+// declines, other features, hand-over on failure and on turning off) and on the fake fork host (stays off, everything
+// reaches the host).
 #include "onr_asi/ngx.h"
 
 #include <windows.h>
@@ -64,6 +65,37 @@ bool load(const std::wstring& dir, const char* flavour, Api& a) {
     return a.alloc && a.create && a.evaluate && a.evaluate_c && a.release && a.hc && a.sc && a.kind && a.enable;
 }
 
+// Each D3D12 Init export, called as the game does: the host gets the version and the info as passed, and the plugin
+// keeps the info's feature path (a hook with the arguments swapped reads the version as the info pointer and crashes).
+void inits(const Api& a) {
+    struct Seen {
+        int version;
+        const ngx::FeatureCommonInfo* info;
+    };
+    auto seen = reinterpret_cast<const Seen* (*)()>(GetProcAddress(a.host, "FakeInitSeen"));
+    auto paths = reinterpret_cast<int (*)()>(GetProcAddress(a.asi, "SampleFeaturePaths"));
+    if (!seen || !paths) {
+        printf("  FAIL: FakeInitSeen / SampleFeaturePaths\n");
+        ++g_fail;
+        return;
+    }
+    const wchar_t* path = L"C:\\features";
+    const ngx::FeatureCommonInfo ci{{&path, 1}, nullptr};
+    int n = paths();
+    auto after = [&](const char* name, ngx::Result r) {
+        const bool ok = r == ngx::kSuccess && seen()->version == 0x15 && seen()->info == &ci && paths() == ++n;
+        printf("  %s: %s\n", name, ok ? "ok" : "FAIL");
+        g_fail += !ok;
+    };
+    auto get = [&](const char* name) { return GetProcAddress(a.host, name); };
+    after("Init", reinterpret_cast<ngx::PfnInit>(get("NVSDK_NGX_D3D12_Init"))(1, L".", nullptr, &ci, 0x15));
+    after("Init_Ext", reinterpret_cast<ngx::PfnInitExt>(get("NVSDK_NGX_D3D12_Init_Ext"))(1, L".", nullptr, 0x15, &ci));
+    after("Init_with_ProjectID",
+          reinterpret_cast<ngx::PfnInitProject>(get("NVSDK_NGX_D3D12_Init_with_ProjectID"))("p", 0, "1", L".", nullptr, &ci, 0x15));
+    after("Init_ProjectID",
+          reinterpret_cast<ngx::PfnInitProjectId>(get("NVSDK_NGX_D3D12_Init_ProjectID"))("p", 0, "1", L".", nullptr, 0x15, &ci));
+}
+
 void official(const std::wstring& dir) {
     printf("official host (hooks mode)\n");
     Api a{};
@@ -73,6 +105,7 @@ void official(const std::wstring& dir) {
         return;
     }
     CHECK(a.kind() == 2);   // HostKind::Official
+    inits(a);
     const HostCounts& h = *a.hc();
     const SampleCounts& s = *a.sc();
     ngx::Parameter* p = nullptr;
@@ -157,6 +190,7 @@ int wmain(int argc, wchar_t** argv) {
         printf("usage: onr_asi_test <test dir>\n");
         return 2;
     }
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // a missing DLL fails the test, no dialog
     official(argv[1]);
     fork(argv[1]);
     printf(g_fail ? "%d checks failed\n" : "all checks passed\n", g_fail);

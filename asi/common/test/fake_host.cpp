@@ -65,15 +65,38 @@ struct Counts {
 };
 Counts g_c{};
 unsigned g_next = 1;
+struct InitSeen {
+    int version;
+    const ngx::FeatureCommonInfo* info;
+};
+InitSeen g_seen{};
+
+ngx::Result seen(int version, const ngx::FeatureCommonInfo* info) {
+    ++g_c.init;
+    g_seen = {version, info};
+    return ngx::kSuccess;
+}
 
 }  // namespace
 
 #define API extern "C" __declspec(dllexport)
 
-API ngx::Result NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device*, const ngx::FeatureCommonInfo*, int) {
-    ++g_c.init;
-    return ngx::kSuccess;
+// The four D3D12 Init exports in OptiScaler's argument order (Init_ProjectID has the version before the info).
+API ngx::Result NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device*, const ngx::FeatureCommonInfo* info, int ver) {
+    return seen(ver, info);
 }
+API ngx::Result NVSDK_NGX_D3D12_Init_Ext(unsigned long long, const wchar_t*, ID3D12Device*, int ver, const ngx::FeatureCommonInfo* info) {
+    return seen(ver, info);
+}
+API ngx::Result NVSDK_NGX_D3D12_Init_with_ProjectID(const char*, int, const char*, const wchar_t*, ID3D12Device*,
+                                                    const ngx::FeatureCommonInfo* info, int ver) {
+    return seen(ver, info);
+}
+API ngx::Result NVSDK_NGX_D3D12_Init_ProjectID(const char*, int, const char*, const wchar_t*, ID3D12Device*, int ver,
+                                               const ngx::FeatureCommonInfo* info) {
+    return seen(ver, info);
+}
+API const InitSeen* FakeInitSeen() { return &g_seen; }
 API ngx::Result NVSDK_NGX_D3D12_AllocateParameters(ngx::Parameter** out) {
     *out = new Params;
     return ngx::kSuccess;

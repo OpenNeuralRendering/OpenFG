@@ -56,3 +56,4 @@ ONR_ASI_ENTRY(g_mod)
 extern "C" __declspec(dllexport) const Counts* SampleCounts() { return &g_c; }
 extern "C" __declspec(dllexport) int SampleHostKind() { return int(onr_asi::host().kind); }
 extern "C" __declspec(dllexport) void SampleEnable(bool on) { onr_asi::set_enabled(on); }
+extern "C" __declspec(dllexport) int SampleFeaturePaths() { return int(onr_asi::ngx_init().feature_paths.size()); }
