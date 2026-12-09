@@ -3,21 +3,28 @@
 // (build_a: fused blend, DL2Net, output pull / push), recorded into the host's D3D12 lists, with the state between real
 // frames (RENAME, FIACAO §4.1) as two buffer sets swapped per real frame. docs/FASE8-RUNTIME.md, docs/FASE9-PRESET-A.md.
 // The same chain on a Vulkan game's own device (OfgCreateVk): VkHostGpu, vkhost.cpp.
+// Outside Windows (a Vulkan layer in a Linux game process) only the Vulkan host is built.
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
 #include <shlobj.h>
+#else
+#include <dlfcn.h>
+#endif
 #include <vulkan/vulkan.h>
 
 #define OPENFG_BUILD
 #include "openfg_api.h"
 
 #include "gpu.hpp"
+#include "vkinst.hpp"
 #include "net.hpp"
 #include "weights.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <chrono>
 #include <cmath>
@@ -36,11 +43,12 @@ using namespace ofg;
 
 namespace {
 
-std::string g_create_error;
+thread_local std::string g_create_error;   // OfgGetLastError(null): the last create on the calling thread
 
 // texture formats the ingest / pack_out kernels know (codes as in the shaders)
-enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24 };
+enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24, F_RGB9E5 = 13 };
 
+#ifdef _WIN32
 Fmt fmt_of(DXGI_FORMAT f) {
     switch (f) {
     case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS: return F_RGBA8;
@@ -55,11 +63,13 @@ Fmt fmt_of(DXGI_FORMAT f) {
     case DXGI_FORMAT_R16_FLOAT: return F_R16F;
     case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS: return F_R16;
     case DXGI_FORMAT_R11G11B10_FLOAT: return F_R11G11B10F;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return F_RGB9E5;
     case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: return F_RGBA32F;
     case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: return F_D24;
     default: return F_NONE;
     }
 }
+#endif
 Fmt fmt_of_vk(uint32_t f) {
     switch (VkFormat(f)) {
     case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
@@ -73,6 +83,7 @@ Fmt fmt_of_vk(uint32_t f) {
     case VK_FORMAT_R16_SFLOAT: return F_R16F;
     case VK_FORMAT_R16_UNORM: case VK_FORMAT_D16_UNORM: case VK_FORMAT_D16_UNORM_S8_UINT: return F_R16;
     case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return F_R11G11B10F;
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return F_RGB9E5;
     case VK_FORMAT_R32G32B32A32_SFLOAT: return F_RGBA32F;
     case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_X8_D24_UNORM_PACK32: return F_D24;
     default: return F_NONE;
@@ -132,10 +143,10 @@ struct OfgContext {
     std::mutex m;
     std::string err;
     OfgLogFn logfn = nullptr;
-    std::unique_ptr<VkCompiler> vkc;
     std::unique_ptr<Gpu> gpu;
     bool vk = false;               // the Vulkan host (OfgCreateVk): OfgTexture.resource is an OfgVkImage*, state a VkImageLayout
     void* vk_device = nullptr;     // its VkDevice (OfgDestroyNow)
+    VkHostGpu* vkd3d = nullptr;    // Proton: gpu on vkd3d-proton's VkDevice, the textures D3D12 resources read as its images
     std::unique_ptr<Net> net, net2;
     std::map<std::string, Kernel> k;
     fs::path spv;
@@ -146,6 +157,7 @@ struct OfgContext {
     bool A = false;
     uint32_t ka = 0, W2 = 0, H2 = 0, wl = 0, hl = 0, nl = 0;
     Fmt fout = F_NONE;
+    uint32_t raw_bb = 0;   // the backbuffer format given at Create (for the log)
     bool wide = false, hdr = false;
     bool hdr10 = false;   // RGB10A2 is HDR10 (PQ BT.2020): worked on in the SDR-like space (OfgCreateInfo.color_space 1, OFG_HDR10 for tests)
     bool cubic = false;   // blend_lite cubic: Catmull-Rom re-sampling where the candidates agree (OfgCreateInfo.cubic_warp, OFG_CUBIC for tests)
@@ -267,16 +279,35 @@ struct OfgContext {
             d.img = {reinterpret_cast<void*>(uintptr_t(v->image)), t.state, v->format}, d.w = v->width, d.h = v->height, d.raw = v->format;
             d.f = fmt_of_vk(v->format);
         } else {
+#ifdef _WIN32
             auto* r = static_cast<ID3D12Resource*>(t.resource);
             D3D12_RESOURCE_DESC rd = r->GetDesc();
-            d.img = {r, t.state, uint32_t(rd.Format)}, d.w = uint32_t(rd.Width), d.h = rd.Height, d.raw = uint32_t(rd.Format);
+            d.img = vkd3d ? vkd3d->d3d12_image(r, t.state) : Img{r, t.state, uint32_t(rd.Format)};
+            d.w = uint32_t(rd.Width), d.h = rd.Height, d.raw = uint32_t(rd.Format);
             d.f = fmt_of(rd.Format);
+#endif
         }
         d.img.bpp = bpp(d.f);
         return d;
     }
+    // outputs and backbuffers take W x H copies with the backbuffer's pitch: another texel size would copy past the rows
+    void check_size(const OfgTexture& t, const char* what) {
+        const TexD d = tex(t);
+        if (d.w < W || d.h < H) throw std::invalid_argument(std::string(what) + " smaller than the frame: recreate");
+        if (d.f != fout) {
+            const std::string e = std::string(what) + " format " + std::to_string(d.raw) + " is not the backbuffer's (" +
+                                  std::to_string(raw_bb) + "): recreate";
+            log(1, "OpenFG: %s", e.c_str());
+            throw std::invalid_argument(e);
+        }
+    }
     // an output / backbuffer copied as the frame format
     Img img(const OfgTexture& t) const {
+        if (vkd3d) {
+            Img i = vkd3d->d3d12_image(t.resource, t.state);
+            i.bpp = bpp(fout);
+            return i;
+        }
         if (!vk) return {t.resource, t.state, 0, bpp(fout)};
         auto* v = static_cast<const OfgVkImage*>(t.resource);
         return {v ? reinterpret_cast<void*>(uintptr_t(v->image)) : nullptr, t.state, v ? v->format : 0, bpp(fout)};
@@ -290,7 +321,7 @@ struct OfgContext {
     void close_pair();
     void hold(const OfgTexture& out);
     bool pair_open = false, pair_hist = false;   // a real frame made, its generated frames still coming
-    uint32_t pair_n = 0, cur_ring = 0;
+    uint32_t pair_n = 0, pair_si = 0, cur_ring = 0;
     // UI recomposition of this pair (blend_lite uirc; 0 off): as the DLL with recomposition, the DL1Net then works on the
     // HUD-less without the UI force, and the state's full-size colour (0x1 / 0xe) is the HUD-less, its copy (0x2 / 0xf)
     // the backbuffer (+ UI alpha)
@@ -313,7 +344,11 @@ static uint32_t fbits(float f) {
 }
 
 void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
+#ifdef _WIN32
     auto* dev = static_cast<ID3D12Device*>(ci.device);
+#else
+    if (!vd) throw std::invalid_argument("D3D12 hosts need the Windows build");
+#endif
     vk = vd != nullptr;
     W = ci.width, H = ci.height;
     hw = W / 2, hh = H / 2;
@@ -337,16 +372,21 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     while (H > 480 * ka) ka *= 2;
     W2 = gdiv(W, 16 * ka) * 16 * ka, H2 = gdiv(H, 16 * ka) * 16 * ka;
     wl = W2 / ka, hl = H2 / ka;
+    raw_bb = ci.format;
+#ifdef _WIN32
     fout = vk ? fmt_of_vk(ci.format) : fmt_of(DXGI_FORMAT(ci.format));
-    if (fout != F_RGBA8 && fout != F_BGRA8 && fout != F_RGB10A2 && fout != F_RGBA16F)
-        throw std::invalid_argument("backbuffer format " + std::to_string(ci.format) + " not supported (RGBA8, BGRA8, RGB10A2, RGBA16F)");
-    wide = fout == F_RGB10A2 || fout == F_RGBA16F;
+#else
+    fout = fmt_of_vk(ci.format);
+#endif
+    if (fout != F_RGBA8 && fout != F_BGRA8 && fout != F_RGB10A2 && fout != F_RGBA16F && fout != F_RGB9E5)
+        throw std::invalid_argument("backbuffer format " + std::to_string(ci.format) + " not supported (RGBA8, BGRA8, RGB10A2, RGBA16F, R9G9B9E5)");
+    wide = fout == F_RGB10A2 || fout == F_RGBA16F || fout == F_RGB9E5;
     c_st = -int(W * 8 + 3);
     if (ci.preset == OFG_PRESET_A) {   // its output chain writes RGBA8 and reads the state as f32
-        if (fout == F_RGBA16F) throw std::invalid_argument("preset A: HDR (RGBA16F) not supported yet");
+        if (fout == F_RGBA16F || fout == F_RGB9E5) throw std::invalid_argument("preset A: HDR (RGBA16F / R9G9B9E5) not supported yet");
         wide = false, c_st = 4;
     }
-    hdr = fout == F_RGBA16F;
+    hdr = fout == F_RGBA16F || fout == F_RGB9E5;
     if (hdr10 && (fout != F_RGB10A2 || A)) hdr10 = false;   // HDR10 working space: preset C on an RGB10A2 swapchain
     auto c32 = [](uint32_t x) { return (x + 31) / 32 * 32; };
     Wt = c32(lw / 2), Ht = c32(lh / 2);
@@ -356,12 +396,19 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     // shader folder
     if (ci.shader_dir && *ci.shader_dir) spv = ci.shader_dir;
     else {
+#ifdef _WIN32
         HMODULE self = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&g_create_error), &self);
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&OfgGetAbiVersion), &self);
         wchar_t p[MAX_PATH] = {};
         GetModuleFileNameW(self, p, MAX_PATH);
         spv = fs::path(p).parent_path() / L"openfg";
+#else
+        Dl_info self{};
+        dladdr(reinterpret_cast<void*>(&OfgGetAbiVersion), &self);
+        spv = fs::path(self.dli_fname ? self.dli_fname : "").parent_path() / "openfg";
+#endif
     }
+#ifdef _WIN32
     std::wstring cache;
     if (ci.cache_dir && *ci.cache_dir) cache = ci.cache_dir;
     else {
@@ -369,28 +416,54 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &la))) cache = std::wstring(la) + L"\\OpenFG";
         CoTaskMemFree(la);
     }
+#endif
 
     auto t0 = std::chrono::steady_clock::now();
     std::string e;
     if (vk) {   // the game's device: no compiler device of our own (it would go through the host's Vulkan hooks)
-        VkPhysicalDeviceProperties pp{};
-        vkGetPhysicalDeviceProperties(static_cast<VkPhysicalDevice>(vd->physical_device), &pp);
-        if (pp.vendorID != 0x1002) throw std::invalid_argument(std::string("GPU ") + pp.deviceName + " is not an AMD Radeon");
-        snprintf(info.gpu_name, sizeof info.gpu_name, "%s", pp.deviceName);
+        // a layer host's own instance functions (the trailing fields), else the loader's
+        const bool chain = vd->size >= offsetof(OfgVkDevice, instance) + sizeof(vd->instance) && vd->get_instance_proc_addr;
+        const VkInst vi = vk_inst(chain ? vd->get_instance_proc_addr : nullptr, chain ? vd->instance : nullptr);
+        if (!vi.ok()) throw std::invalid_argument("Vulkan host: no instance functions (OfgVkDevice.get_instance_proc_addr)");
+        VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+        vi.GetPhysicalDeviceProperties2(static_cast<VkPhysicalDevice>(vd->physical_device), &pp);
+        // the vendor and name the game sees can be spoofed (OptiScaler [Spoofing]); the kernel driver's are not
+        const RealAdapterInfo real = id.deviceLUIDValid ? query_real_adapter_info(id.deviceLUID) : RealAdapterInfo{};
+        if ((real.ok ? real.vendor_id : pp.properties.vendorID) != 0x1002)
+            throw std::invalid_argument("GPU " + (real.name.empty() ? std::string(pp.properties.deviceName) : real.name) + " is not an AMD Radeon");
+        snprintf(info.gpu_name, sizeof info.gpu_name, "%s", real.name.empty() ? pp.properties.deviceName : real.name.c_str());
         vk_device = vd->device;
         auto g = std::make_unique<VkHostGpu>();
-        if (!g->init(vd->physical_device, vd->device, vd->get_device_proc_addr, e)) throw std::invalid_argument("Vulkan host: " + e);
+        if (!g->init(vi, vd->physical_device, vd->device, vd->get_device_proc_addr, e)) throw std::invalid_argument("Vulkan host: " + e);
+        gpu = std::move(g);
+#ifdef _WIN32
+    } else if (VkHostGpu::is_vkd3d(dev)) {
+        // Proton: vkd3d-proton's own VkDevice through its interop, the lists recorded into as Vulkan command buffers
+        // (no AMD D3D12 driver there, and D3DKMT does not name the GPU); the vendor and generation from that device
+        auto g = std::make_unique<VkHostGpu>();
+        std::string note;
+        if (!g->init_vkd3d(dev, e, note)) throw std::invalid_argument("vkd3d-proton: " + e);
+        log(1, "OpenFG: vkd3d-proton interop, the chain on its own Vulkan device%s%s%s", note.empty() ? "" : " (not enabled there: ", note.c_str(),
+            note.empty() ? "" : ")");
+        snprintf(info.gpu_name, sizeof info.gpu_name, "%s", g->name.c_str());
+        vkd3d = g.get();
         gpu = std::move(g);
     } else {
         LUID luid = dev->GetAdapterLuid();
-        vkc = std::make_unique<VkCompiler>();
-        if (!vkc->init(reinterpret_cast<const uint8_t*>(&luid), e)) throw std::runtime_error("Vulkan compiler: " + e);
-        if (vkc->name.find("Radeon") == std::string::npos && vkc->name.find("AMD") == std::string::npos)
-            throw std::invalid_argument("GPU " + vkc->name + " is not an AMD Radeon");
+        // the kernel driver's vendor (OptiScaler's [Spoofing] changes what DXGI and Vulkan report); without it, the
+        // AMD D3D12 driver loaded in the process
+        const RealAdapterInfo real = query_real_adapter_info(reinterpret_cast<const uint8_t*>(&luid));
+        if (real.ok ? real.vendor_id != 0x1002 : !GetModuleHandleW(L"amdxc64.dll")) {
+            char m[96];
+            snprintf(m, sizeof m, "GPU %s (PCI vendor 0x%04x) is not an AMD Radeon", real.name.c_str(), real.vendor_id);
+            throw std::invalid_argument(m);
+        }
         auto g = std::make_unique<D3dGpu>();
-        if (!g->init(dev, vkc.get(), cache, e)) throw std::invalid_argument("D3D12 path: " + e);
+        if (!g->init(dev, real, cache, e)) throw std::invalid_argument("D3D12 path: " + e);
+        snprintf(info.gpu_name, sizeof info.gpu_name, "%s", !real.name.empty() ? real.name.c_str() : g->compiler_made() ? g->compiler_made()->name.c_str() : "AMD Radeon");
         gpu = std::move(g);
-        snprintf(info.gpu_name, sizeof info.gpu_name, "%s", vkc->name.c_str());
+#endif
     }
 
     // The GPU generation from the driver's own ELF of a small kernel: the DL1Net kernels place matrix elements in
@@ -400,6 +473,7 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     const uint32_t mach = gpu->mach();
     const bool gfx12 = mach == 0x48 || mach == 0x4e;
     const bool gfx11 = mach == 0x41 || mach == 0x43 || mach == 0x44 || mach == 0x46 || mach == 0x47 || mach == 0x4a || mach == 0x55 || mach == 0x58;
+    if (gpu->mach_named()) log(1, "OpenFG: GPU generation from the Vulkan device's name / PCI id (gfx MACH 0x%02x): no driver ELF on this device", mach);
     fs::path netdir = spv / L"net";
     if (const char* ns = getenv("OFG_NET_SET"); ns && *ns) {   // a named set on any GPU (checks and test kits)
         netdir = spv / ns;
@@ -502,9 +576,14 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     else
         K(d2 == 4 ? "downsample4" : "downsample"), K("blend_lite");
     auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#ifdef _WIN32
     const auto* d3d = dynamic_cast<const D3dGpu*>(gpu.get());
-    log(0, "OpenFG ready (%s): %ux%u, preset %c, %s, pipelines %u cached / %u built, %.0f ms%s", OFG_RUNTIME_VERSION, W, H, A ? 'A' : 'C', info.gpu_name, gpu->cache_hits(),
-        gpu->cache_misses(), ms, vk ? ", Vulkan host" : d3d && !d3d->rs_on_pso() ? ", PSOs without root signature" : "");
+#else
+    const struct { bool rs_on_pso() const { return true; } const void* compiler_made() const { return this; } }* d3d = nullptr;
+#endif
+    log(0, "OpenFG ready (%s): %ux%u, preset %c, %s, pipelines %u cached / %u built, %.0f ms%s%s", OFG_RUNTIME_VERSION, W, H, A ? 'A' : 'C', info.gpu_name, gpu->cache_hits(),
+        gpu->cache_misses(), ms, vk ? ", Vulkan host" : vkd3d ? ", vkd3d-proton interop" : d3d && !d3d->rs_on_pso() ? ", PSOs without root signature" : "",
+        d3d && !d3d->compiler_made() ? ", no Vulkan compiler device" : "");
 }
 
 static bool invert4(const float m[16], float out[16]) {
@@ -627,7 +706,7 @@ void OfgContext::real_frame(const Slot& s) {
 
     // 4. DownsampleRGBAndEstimateUIFused (N = d2: low outputs at l; A: alpha_flag 0, no HUD-less copy, f32 inputs)
     if (A)
-        run("downsample_a", g16(hw, hh), PC().a(a_bb).a(a_hl).a(a_ui).a(p.s0e).a(c.s0e).a(uint64_t(0)).a(c.s11).a(B("r_12")).a(c.s13)
+        run("downsample_a", gdiv(W, 32), gdiv(H, 32), 1, PC().a(a_bb).a(a_hl).a(a_ui).a(p.s0e).a(c.s0e).a(uint64_t(0)).a(c.s11).a(B("r_12")).a(c.s13)
                                             .i(int(W)).i(int(H)).i(int(hw)).i(int(hh)).f(invW).f(invH));
     else
         run(d2 == 4 ? "downsample4" : "downsample", gdiv(W, 32), gdiv(H, 32), 1,
@@ -831,7 +910,10 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt) {
     gpu->stamp();
     const uint32_t bp = pitch_of(W, fout);
     gpu->copy_texture_to_buffer(bb.img, B("bb_raw"), 0, bp, W, H);
-    if (!s.valid) return false;   // no inputs for this frame: hold (copy the backbuffer)
+    if (!s.valid) {   // no inputs for this frame: hold (copy the backbuffer), and the next pair starts over
+        history = 0;
+        return false;
+    }
     const int presence = (s.fu != F_NONE ? 1 : 0) | (s.fh != F_NONE ? 2 : 0);
     // UI recomposition needs the HUD-less; auto (3) takes it when the game also marks its UI with a UI texture, whose
     // alpha (kept in the backbuffer copy's .w) then says how much of the scene the UI covers (bit 2)
@@ -845,8 +927,8 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt) {
     auto code8 = [](Fmt f, uint32_t pitch) { return -int((pitch / 4) * 8 + (f == F_BGRA8 ? 2u : 1u)); };
     if (is8(fout)) a_bb = B("bb_raw").addr, c_bb = code8(fout, bp);
     else ingest(B("bb_raw"), fout, bp, W, H, mk("in_bb", uint64_t(W) * H * 16), W, H, 4, hdr ? hdr_x : hdr10 ? 5 : 0), a_bb = B("in_bb").addr, c_bb = 4;
-    // a float HUD-less beside an scRGB backbuffer is scRGB too; other formats are taken as the backbuffer's encoding
-    const bool hl_float = s.fh == F_RGBA16F || s.fh == F_RGBA32F || s.fh == F_R11G11B10F;
+    // a float HUD-less beside an scRGB/HDR backbuffer is linear float too; other formats are taken as the backbuffer's encoding
+    const bool hl_float = s.fh == F_RGBA16F || s.fh == F_RGBA32F || s.fh == F_R11G11B10F || s.fh == F_RGB9E5;
     if (s.fh == F_NONE && !A) a_hl = a_bb, c_hl = c_bb;
     else if (s.fh == F_NONE) a_hl = a_bb, c_hl = 4;
     else if (is8(s.fh) && s.hw == W && s.hh == H) a_hl = s.hl.addr, c_hl = code8(s.fh, pitch_of(s.hw, s.fh));
@@ -890,15 +972,21 @@ void OfgContext::hold(const OfgTexture& out) {
 
 bool OfgContext::generate(void* cl, uint32_t si, const OfgGenerateDesc& d, OfgAfterFrameFn after, void* user) {
     if (d.count > OFG_MAX_GENERATED) throw std::invalid_argument("count > " + std::to_string(OFG_MAX_GENERATED));
-    for (uint32_t i = 0; i < d.count; ++i)
+    for (uint32_t i = 0; i < d.count; ++i) {
         if (!d.outputs[i].resource) throw std::invalid_argument("missing output");
+        check_size(d.outputs[i], "output");
+    }
     close_pair();
     const bool started = begin_pair(cl, si, d.backbuffer);
     for (uint32_t i = 0; i < d.count; ++i) {
         if (started && pair_hist) gen_frame(int(i + 1), int(d.count), d.outputs[i]);
         else hold(d.outputs[i]);
         if (started) gpu->stamp();
-        if (after) after(user, cl, i);
+        if (after) {   // vkd3d-proton: the host's D3D12 commands outside the interop
+            if (vkd3d) vkd3d->pause();
+            after(user, cl, i);
+            if (vkd3d) vkd3d->resume();
+        }
     }
     if (started) stamp_counts[cur_ring] = gpu->queries();
     gpu->unbind();
@@ -915,11 +1003,12 @@ bool OfgContext::generate_indexed(void* cl, uint32_t si, const OfgTexture& bbt, 
                                   uint32_t k, uint32_t n) {
     if (!out.resource || !bbt.resource) throw std::invalid_argument("missing backbuffer or output");
     if (n < 1 || n > OFG_MAX_GENERATED || k < 1 || k > n) throw std::invalid_argument("index / count out of range");
+    check_size(out, "output"), check_size(bbt, "backbuffer");
     bool made = false;
     if (k == 1) {
         close_pair();
         const bool started = begin_pair(cl, si, bbt);
-        pair_n = n;
+        pair_n = n, pair_si = si % OFG_SLOTS;
         if (started && pair_hist) gen_frame(1, int(n), out), made = true;
         else hold(out);
         if (started) gpu->stamp(), stamp_counts[cur_ring] = gpu->queries();
@@ -928,6 +1017,10 @@ bool OfgContext::generate_indexed(void* cl, uint32_t si, const OfgTexture& bbt, 
         const uint32_t ring = gen_slot++ % (Gpu::kSlots - 1);
         stamp_counts[ring] = 0;
         gpu->bind(cl, ring);
+        if (pair_si != si % OFG_SLOTS) {   // a real frame went by without index 1
+            if (pair_open) close_pair();
+            history = 0;
+        }
         if (pair_open && pair_hist && pair_n == n) gen_frame(int(k), int(n), out), made = true;
         else {   // no pair for this frame: the backbuffer given now
             gpu->copy_texture_to_buffer(img(bbt), B("bb_raw"), 0, pitch_of(W, fout), W, H);
@@ -940,7 +1033,18 @@ bool OfgContext::generate_indexed(void* cl, uint32_t si, const OfgTexture& bbt, 
     return made;
 }
 
+// ExitProcess (the detach with a non-null reserved): the other threads are gone and the driver may be half torn down,
+// so nothing is released or started from then on (a host's static destructors may still call OfgDestroy)
+static std::atomic<bool> g_exiting{false};
+
 extern "C" {
+
+#ifdef _WIN32
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_DETACH && reserved) g_exiting = true;
+    return TRUE;
+}
+#endif
 
 OFG_API uint32_t OfgGetAbiVersion(void) { return OFG_ABI_VERSION; }
 
@@ -995,20 +1099,33 @@ OFG_API OfgResult OfgCreate(const OfgCreateInfo* info, OfgContext** out) {
 }
 
 OFG_API OfgResult OfgCreateVk(const OfgCreateInfo* info, const OfgVkDevice* vk, OfgContext** out) {
-    if (!info || !out || !vk || info->size < offsetof(OfgCreateInfo, sharp_warp) || vk->size < sizeof(OfgVkDevice) || !vk->physical_device ||
+    if (!info || !out || !vk || info->size < offsetof(OfgCreateInfo, sharp_warp) || vk->size < offsetof(OfgVkDevice, get_instance_proc_addr) ||
+        !vk->physical_device ||
         !vk->device)
         return OFG_BAD_ARGS;
     return create_ctx(info, vk, out);
 }
 
-OFG_API OfgResult OfgPrepareVkDevice(void* physical_device, uint32_t instance_api_version, const void* create_info, void* out, void** setup) {
+static OfgResult prepare(const VkInst& vi, void* physical_device, uint32_t instance_api_version, const void* create_info, void* out,
+                         void** setup) {
     if (!physical_device || !create_info || !out || !setup) return OFG_BAD_ARGS;
     *setup = nullptr;
     std::string why;
-    if (instance_api_version < VK_API_VERSION_1_3) why = "the game's Vulkan instance asks for less than 1.3";
-    else if (vk_prepare_device(physical_device, create_info, out, setup, why) == 0) return OFG_OK;
+    if (!vi.ok()) why = "no Vulkan instance functions";
+    else if (instance_api_version < VK_API_VERSION_1_3) why = "the game's Vulkan instance asks for less than 1.3";
+    else if (vk_prepare_device(vi, physical_device, create_info, out, setup, why) == 0) return OFG_OK;
     g_create_error = why;
     return OFG_UNSUPPORTED;
+}
+
+OFG_API OfgResult OfgPrepareVkDevice(void* physical_device, uint32_t instance_api_version, const void* create_info, void* out, void** setup) {
+    return prepare(vk_inst(nullptr, nullptr), physical_device, instance_api_version, create_info, out, setup);
+}
+
+OFG_API OfgResult OfgPrepareVkDeviceChain(const OfgVkDevice* vk, uint32_t instance_api_version, const void* create_info, void* out,
+                                          void** setup) {
+    if (!vk || vk->size < sizeof(OfgVkDevice) || !vk->get_instance_proc_addr) return OFG_BAD_ARGS;
+    return prepare(vk_inst(vk->get_instance_proc_addr, vk->instance), vk->physical_device, instance_api_version, create_info, out, setup);
 }
 
 OFG_API OfgResult OfgFinishVkDevice(void* setup, void* device) {
@@ -1025,7 +1142,7 @@ static std::vector<OfgContext*> g_late;
 
 // the host's lists may still use the buffers: released 2 s later (as OpenRR's Destroy)
 OFG_API void OfgDestroy(OfgContext* ctx) {
-    if (!ctx) return;
+    if (!ctx || g_exiting) return;
     if (getenv("OFG_DESTROY_NOW")) {
         delete ctx;
         return;
@@ -1036,25 +1153,24 @@ OFG_API void OfgDestroy(OfgContext* ctx) {
             g_late.push_back(ctx);
         }
         std::thread([ctx] {
-            Sleep(2000);
-            {
-                std::lock_guard<std::mutex> l(g_late_m);
-                auto it = std::find(g_late.begin(), g_late.end(), ctx);
-                if (it == g_late.end()) return;
-                g_late.erase(it);
-            }
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            // under the lock: OfgDestroyNow returns only after this delete
+            std::lock_guard<std::mutex> l(g_late_m);
+            auto it = std::find(g_late.begin(), g_late.end(), ctx);
+            if (it == g_late.end()) return;
+            g_late.erase(it);
             delete ctx;
         }).detach();
         return;
     }
     std::thread([ctx] {
-        Sleep(2000);
+        std::this_thread::sleep_for(std::chrono::seconds(2));
         delete ctx;
     }).detach();
 }
 
 OFG_API void OfgDestroyNow(OfgContext* ctx) {
-    if (!ctx) return;
+    if (!ctx || g_exiting) return;
     std::vector<OfgContext*> gone{ctx};
     {
         std::lock_guard<std::mutex> l(g_late_m);
@@ -1182,6 +1298,13 @@ OFG_API OfgResult OfgDebugDownload(OfgContext* ctx, const char* name, void* dst,
     }
 }
 
-OFG_API const char* OfgGetLastError(OfgContext* ctx) { return ctx ? ctx->err.c_str() : g_create_error.c_str(); }
+// a context's error is copied under its lock: another thread's call may be writing it
+OFG_API const char* OfgGetLastError(OfgContext* ctx) {
+    if (!ctx) return g_create_error.c_str();
+    static thread_local std::string copy;
+    std::lock_guard<std::mutex> l(ctx->m);
+    copy = ctx->err;
+    return copy.c_str();
+}
 
 }  // extern "C"

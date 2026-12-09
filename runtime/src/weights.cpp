@@ -34,30 +34,32 @@ struct Pe {
     }
     int64_t off(uint32_t rva) const {
         for (auto& s : secs)
-            if (s.rva <= rva && rva < s.rva + std::max(s.vsize, s.rsize)) return rva - s.rva >= s.rsize ? -1 : int64_t(s.raw) + (rva - s.rva);
+            if (s.rva <= rva && rva - s.rva < std::max(s.vsize, s.rsize)) return rva - s.rva >= s.rsize ? -1 : int64_t(s.raw) + (rva - s.rva);
         return -1;
     }
 };
 
 Pe load_pe(const std::wstring& path) {
     Pe p;
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(fs::path(path), std::ios::binary);
     if (!f) throw std::runtime_error("cannot open nvngx_dlssg.dll");
     p.d.assign(std::istreambuf_iterator<char>(f), {});
     if (p.d.size() < 0x400) throw std::runtime_error("nvngx_dlssg.dll: too small");
+    if (p.at<uint16_t>(0) != 0x5a4d) throw std::runtime_error("nvngx_dlssg.dll: not a PE");
     uint32_t e = p.at<uint32_t>(0x3c);
     if (p.at<uint32_t>(e) != 0x4550) throw std::runtime_error("nvngx_dlssg.dll: not a PE");
     uint16_t nsec = p.at<uint16_t>(e + 6), optsz = p.at<uint16_t>(e + 20);
     size_t opt = e + 24;
     if (p.at<uint16_t>(opt) != 0x20b) throw std::runtime_error("nvngx_dlssg.dll: not PE32+");
+    if (optsz < 112 + 8 * 4 || p.at<uint32_t>(opt + 108) < 4) throw std::runtime_error("nvngx_dlssg.dll: no exception directory");
     p.pdata_rva = p.at<uint32_t>(opt + 112 + 8 * 3), p.pdata_size = p.at<uint32_t>(opt + 112 + 8 * 3 + 4);
     for (int i = 0; i < nsec; ++i) {
         size_t o = opt + optsz + 40 * i;
         Sec s;
-        char nm[9] = {};
-        memcpy(nm, p.d.data() + o, 8);
-        s.name = nm;
         s.vsize = p.at<uint32_t>(o + 8), s.rva = p.at<uint32_t>(o + 12), s.rsize = p.at<uint32_t>(o + 16), s.raw = p.at<uint32_t>(o + 20);
+        char nm[9] = {};
+        memcpy(nm, p.d.data() + o, 8);   // within the checked reads above
+        s.name = nm;
         p.secs.push_back(s);
     }
     return p;

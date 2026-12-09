@@ -6,7 +6,7 @@ OpenFG runs NVIDIA's DLSS Frame Generation (DLSS-G) on AMD Radeon RX 9000 cards 
 scratch. It is the frame generation runtime of the OpenNR project: when a game turns on DLSS Frame Generation,
 OptiScaler hands the frames to OpenFG. RX 7000 cards and RDNA3 / RDNA 3.5 graphics are experimental.
 
-**Status:** 0.1.0, released on 2026-11-30.
+**Status:** 0.1.1, released on 2026-12-08.
 
 Copyright (c) 2026 OpenNR. License: GPL-3.0-or-later (see [License](#license)).
 

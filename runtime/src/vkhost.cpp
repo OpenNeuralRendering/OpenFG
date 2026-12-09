@@ -8,8 +8,21 @@
 // GPU generation (which DL1Net kernels) comes from the driver's ELF of fill4 on the game's device itself, through
 // VK_KHR_pipeline_executable_properties added with the rest (no device of our own: it would go through the host's
 // Vulkan hooks); without it the generation is unknown and the runtime refuses, as on D3D12.
+//
+// Under Proton the D3D12 device is vkd3d-proton's (VkHostGpu::init_vkd3d): the same chain on its own VkDevice, recorded
+// into the game's D3D12 lists through vkd3d-proton's interop between two full barriers, the game's textures read as
+// vkd3d-proton's images. The approach of TheAutomatic's OpenRR-ASI Linux port (OpenRR d23944a).
 #include "gpu.hpp"
+#include "vkinst.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d12.h>
+#endif
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -21,9 +34,61 @@
 #include <set>
 #include <stdexcept>
 
+#ifdef _WIN32
+// vkd3d-proton's interop interfaces (include/vkd3d_device_vkd3d_ext.idl, LGPL-2.1-or-later, the vkd3d-proton authors),
+// as TheAutomatic's OpenRR-ASI Linux port declares them (asi/src/rr_pe_vkd3d_interop.hpp)
+MIDL_INTERFACE("39da4e09-bd1c-4198-9fae-86bbe3be41fd")
+ID3D12DXVKInteropDevice : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetDXGIAdapter(REFIID iid, void** object) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetInstanceExtensions(UINT* count, const char** extensions) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceExtensions(UINT* count, const char** extensions) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFeatures(const VkPhysicalDeviceFeatures2** features) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetVulkanHandles(VkInstance* instance, VkPhysicalDevice* physical, VkDevice* device) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetVulkanQueueInfo(ID3D12CommandQueue* queue, VkQueue* vk_queue, UINT32* family) = 0;
+    virtual void STDMETHODCALLTYPE GetVulkanImageLayout(ID3D12Resource* resource, D3D12_RESOURCE_STATES state, VkImageLayout* layout) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetVulkanResourceInfo(ID3D12Resource* resource, UINT64* handle, UINT64* offset) = 0;
+    virtual HRESULT STDMETHODCALLTYPE LockCommandQueue(ID3D12CommandQueue* queue) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnlockCommandQueue(ID3D12CommandQueue* queue) = 0;
+};
+MIDL_INTERFACE("902d8115-59eb-4406-9518-fe00f991ee65")
+ID3D12DXVKInteropDevice1 : public ID3D12DXVKInteropDevice {
+    virtual HRESULT STDMETHODCALLTYPE GetVulkanResourceInfo1(ID3D12Resource* resource, UINT64* handle, UINT64* offset, VkFormat* format) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandQueue(const D3D12_COMMAND_QUEUE_DESC* desc, UINT32 family, ID3D12CommandQueue** queue) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateInteropCommandAllocator(D3D12_COMMAND_LIST_TYPE type, UINT32 family, ID3D12CommandAllocator** allocator) = 0;
+    virtual HRESULT STDMETHODCALLTYPE BeginVkCommandBufferInterop(ID3D12CommandList* list, VkCommandBuffer* cmd) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EndVkCommandBufferInterop(ID3D12CommandList* list) = 0;
+};
+#else
+struct ID3D12DXVKInteropDevice1;   // the interop is vkd3d-proton's, inside the Windows build under Proton
+#endif
+
 namespace ofg {
 
 namespace {
+
+// the GPU generation when no driver ELF says it (RADV, or a device made without pipeline executable properties): RADV's
+// device name ("... (RADV GFX1201)", older Mesa "(RADV NAVI31)"), else the PCI id; 0 when neither is known
+uint32_t mach_of_device(const VkInst& vi, VkPhysicalDevice phys) {
+    VkPhysicalDeviceProperties p{};
+    vi.GetPhysicalDeviceProperties(phys, &p);
+    if (p.vendorID != 0x1002) return 0;
+    static const struct { const char* tag; uint32_t mach; } names[] = {
+        {"GFX1200", 0x48}, {"GFX1201", 0x4e}, {"GFX1100", 0x41}, {"GFX1101", 0x46}, {"GFX1102", 0x47}, {"GFX1103", 0x44},
+        {"GFX1150", 0x43}, {"GFX1151", 0x4a}, {"GFX1152", 0x55}, {"GFX1153", 0x58},
+        {"NAVI48", 0x4e}, {"NAVI44", 0x48}, {"NAVI31", 0x41}, {"NAVI32", 0x46}, {"NAVI33", 0x47}, {"PHOENIX", 0x44}};
+    for (auto& n : names)
+        if (strstr(p.deviceName, n.tag)) return n.mach;
+    static const struct { uint16_t id; uint32_t mach; } ids[] = {
+        {0x7550, 0x4e}, {0x7551, 0x4e}, {0x7590, 0x48},                                                              // RX 9000
+        {0x744c, 0x41}, {0x7448, 0x41}, {0x7449, 0x41}, {0x744a, 0x41}, {0x744b, 0x41}, {0x745e, 0x41},                // Navi 31
+        {0x747e, 0x46}, {0x7470, 0x46}, {0x7460, 0x46}, {0x7461, 0x46},                                                // Navi 32
+        {0x7480, 0x47}, {0x7481, 0x47}, {0x7483, 0x47}, {0x7487, 0x47}, {0x7489, 0x47}, {0x748b, 0x47}, {0x7499, 0x47},
+        {0x749f, 0x47},                                                                                                // Navi 33
+        {0x15bf, 0x44}, {0x15c8, 0x44}, {0x150e, 0x43}, {0x1586, 0x4a}, {0x1114, 0x55}};                              // RDNA 3 / 3.5 APUs
+    for (auto& d : ids)
+        if (d.id == p.deviceID) return d.mach;
+    return 0;
+}
 
 void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) throw std::runtime_error(std::string(what) + " failed (" + std::to_string(int(r)) + ")");
@@ -53,6 +118,7 @@ struct Setup {
     VkPhysicalDeviceShaderFloat16Int8Features f16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
     VkPhysicalDeviceBufferDeviceAddressFeatures bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
     VkPhysicalDeviceVulkanMemoryModelFeatures vmm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
+    VkPhysicalDeviceScalarBlockLayoutFeatures sbl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES};
     VkPhysicalDeviceShaderAtomicInt64Features a64{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES};
     VkPhysicalDeviceSubgroupSizeControlFeatures ssc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
@@ -90,14 +156,14 @@ bool has_ext(const std::vector<VkExtensionProperties>& e, const char* n) {
 
 }  // namespace
 
-int vk_prepare_device(void* physp, const void* inp, void* outp, void** token, std::string& why) {
+int vk_prepare_device(const VkInst& vi, void* physp, const void* inp, void* outp, void** token, std::string& why) {
     auto phys = static_cast<VkPhysicalDevice>(physp);
     auto* in = static_cast<const VkDeviceCreateInfo*>(inp);
     auto* out = static_cast<VkDeviceCreateInfo*>(outp);
     *out = *in;
     *token = nullptr;
     VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(phys, &props);
+    vi.GetPhysicalDeviceProperties(phys, &props);
     if (props.vendorID != 0x1002) {
         why = "not an AMD GPU";
         return -1;
@@ -107,9 +173,9 @@ int vk_prepare_device(void* physp, const void* inp, void* outp, void** token, st
         return -1;
     }
     uint32_t ne = 0;
-    vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
+    vi.EnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
     std::vector<VkExtensionProperties> exts(ne);
-    vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, exts.data());
+    vi.EnumerateDeviceExtensionProperties(phys, nullptr, &ne, exts.data());
     if (!has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
         why = "the GPU lacks VK_KHR_cooperative_matrix";
         return -1;
@@ -127,11 +193,11 @@ int vk_prepare_device(void* physp, const void* inp, void* outp, void** token, st
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
     VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
-    vkGetPhysicalDeviceFeatures2(phys, &f2);
+    vi.GetPhysicalDeviceFeatures2(phys, &f2);
     const struct { VkBool32 v; const char* n; } req[] = {
         {f2.features.shaderInt64, "shaderInt64"}, {f2.features.shaderInt16, "shaderInt16"}, {f2.features.shaderFloat64, "shaderFloat64"},
         {v11.storageBuffer16BitAccess, "storageBuffer16BitAccess"}, {v12.shaderFloat16, "shaderFloat16"},
-        {v12.bufferDeviceAddress, "bufferDeviceAddress"}, {v12.vulkanMemoryModel, "vulkanMemoryModel"},
+        {v12.bufferDeviceAddress, "bufferDeviceAddress"}, {v12.scalarBlockLayout, "scalarBlockLayout"}, {v12.vulkanMemoryModel, "vulkanMemoryModel"},
         {v12.vulkanMemoryModelDeviceScope, "vulkanMemoryModelDeviceScope"}, {v12.shaderBufferInt64Atomics, "shaderBufferInt64Atomics"},
         {v13.subgroupSizeControl, "subgroupSizeControl"}, {v13.computeFullSubgroups, "computeFullSubgroups"},
         {cm.cooperativeMatrix, "cooperativeMatrix"}};
@@ -170,6 +236,8 @@ int vk_prepare_device(void* physp, const void* inp, void* outp, void** token, st
     s.core_on(S11, &V11::storageBuffer16BitAccess, s.s16, &VkPhysicalDevice16BitStorageFeatures::storageBuffer16BitAccess, "storageBuffer16BitAccess");
     s.core_on(S12, &V12::shaderFloat16, s.f16, &VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16, "shaderFloat16");
     s.core_on(S12, &V12::bufferDeviceAddress, s.bda, &VkPhysicalDeviceBufferDeviceAddressFeatures::bufferDeviceAddress, "bufferDeviceAddress");
+    // push constant blocks with a vec3 across 16 bytes (the kernels' layout): the validation layer asks for it
+    s.core_on(S12, &V12::scalarBlockLayout, s.sbl, &VkPhysicalDeviceScalarBlockLayoutFeatures::scalarBlockLayout, "scalarBlockLayout");
     s.core_on(S12, &V12::vulkanMemoryModel, s.vmm, &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModel, "vulkanMemoryModel");
     s.core_on(S12, &V12::vulkanMemoryModelDeviceScope, s.vmm, &VkPhysicalDeviceVulkanMemoryModelFeatures::vulkanMemoryModelDeviceScope,
               "vulkanMemoryModelDeviceScope");
@@ -196,6 +264,7 @@ int vk_finish_device(void* token, void* device, std::string* added) {
 }
 
 struct VkHostGpu::Impl {
+    VkInst vi_fns;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
 #define OFG_VK_FN(X)                                                                                                                    \
@@ -222,6 +291,29 @@ struct VkHostGpu::Impl {
     std::vector<Pend> pend;   // src.res null: zero fill of dst
     std::vector<std::pair<uint64_t, std::function<void()>>> grave;
     uint64_t binds = 0;
+    ID3D12DXVKInteropDevice1* vi = nullptr;      // vkd3d-proton: the game's D3D12 list is recorded into through it
+    ID3D12GraphicsCommandList* list = nullptr;   // that list while bound
+
+    // vkd3d-proton: the list's Vulkan command buffer from here to interop_end (the compute state bound before is gone)
+    void interop_begin() {
+#ifdef _WIN32
+        cb = VK_NULL_HANDLE;
+        if (FAILED(vi->BeginVkCommandBufferInterop(list, &cb)) || !cb) {
+            cb = VK_NULL_HANDLE, list = nullptr;
+            throw std::runtime_error("vkd3d-proton BeginVkCommandBufferInterop failed");
+        }
+        bound = nullptr;
+        full_barrier();
+#endif
+    }
+    void interop_end() {
+#ifdef _WIN32
+        if (!vi || !list || !cb) return;
+        full_barrier();
+        vi->EndVkCommandBufferInterop(list);
+        cb = VK_NULL_HANDLE;
+#endif
+    }
 
     void kill(Buffer& b) {
         if (b.res) DestroyBuffer(dev, VkBuffer(b.res), nullptr);
@@ -325,20 +417,111 @@ struct VkHostGpu::Impl {
 VkHostGpu::VkHostGpu() : p_(std::make_unique<Impl>()) {}
 
 VkHostGpu::~VkHostGpu() {
-    if (!p_->dev) return;
-    // the host destroys a context only when its recordings are done (OfgDestroy waits, OfgDestroyNow is told so)
-    for (auto& g : p_->grave) g.second();
-    for (auto& x : p_->pend) p_->kill(x.src);
-    if (p_->qp) p_->DestroyQueryPool(p_->dev, p_->qp, nullptr);
-    if (p_->layout) p_->DestroyPipelineLayout(p_->dev, p_->layout, nullptr);
+    if (p_->dev) {
+        // the host destroys a context only when its recordings are done (OfgDestroy waits, OfgDestroyNow is told so)
+        for (auto& g : p_->grave) g.second();
+        for (auto& x : p_->pend) p_->kill(x.src);
+        if (p_->qp) p_->DestroyQueryPool(p_->dev, p_->qp, nullptr);
+        if (p_->layout) p_->DestroyPipelineLayout(p_->dev, p_->layout, nullptr);
+    }
+#ifdef _WIN32
+    if (p_->vi) p_->vi->Release();   // last: it keeps vkd3d-proton's device (and its VkDevice) alive
+#endif
 }
 
-bool VkHostGpu::init(void* phys, void* dev, void* gdpa, std::string& err) {
+#ifndef _WIN32
+// no D3DKMT: the vendor and name are the Vulkan device's (d3d12.cpp on Windows)
+RealAdapterInfo query_real_adapter_info(const uint8_t*) { return {}; }
+bool VkHostGpu::is_vkd3d(ID3D12Device*) { return false; }
+bool VkHostGpu::init_vkd3d(ID3D12Device*, std::string& err, std::string&) {
+    err = "vkd3d-proton interop: Windows build only";
+    return false;
+}
+Img VkHostGpu::d3d12_image(void*, uint32_t) const { throw std::runtime_error("D3D12 textures: Windows build only"); }
+#else
+bool VkHostGpu::is_vkd3d(ID3D12Device* d3d) {
+    ID3D12DXVKInteropDevice* x = nullptr;
+    if (!d3d || FAILED(d3d->QueryInterface(__uuidof(ID3D12DXVKInteropDevice), reinterpret_cast<void**>(&x))) || !x) return false;
+    x->Release();
+    return true;
+}
+
+bool VkHostGpu::init_vkd3d(ID3D12Device* d3d, std::string& err, std::string& note) {
+    Impl& m = *p_;
+    if (FAILED(d3d->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), reinterpret_cast<void**>(&m.vi))) || !m.vi) {
+        m.vi = nullptr;
+        err = "vkd3d-proton without ID3D12DXVKInteropDevice1 (too old: use a current Proton)";
+        return false;
+    }
+    VkInstance inst = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    if (FAILED(m.vi->GetVulkanHandles(&inst, &phys, &dev)) || !phys || !dev) {
+        err = "vkd3d-proton GetVulkanHandles gave no device";
+        return false;
+    }
+    // what vkd3d-proton enabled; the kernels need these (the rest the GPU has is used as the driver builds it)
+    const VkPhysicalDeviceFeatures2* f2 = nullptr;
+    const VkPhysicalDeviceVulkan11Features* v11 = nullptr;
+    const VkPhysicalDeviceVulkan12Features* v12 = nullptr;
+    const VkPhysicalDeviceVulkan13Features* v13 = nullptr;
+    const VkPhysicalDeviceCooperativeMatrixFeaturesKHR* cm = nullptr;
+    if (FAILED(m.vi->GetDeviceFeatures(&f2)) || !f2) {
+        err = "vkd3d-proton GetDeviceFeatures gave none";
+        return false;
+    }
+    v11 = chain_find<const VkPhysicalDeviceVulkan11Features>(f2->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+    v12 = chain_find<const VkPhysicalDeviceVulkan12Features>(f2->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    v13 = chain_find<const VkPhysicalDeviceVulkan13Features>(f2->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    cm = chain_find<const VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(f2->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR);
+    if (!v12 || !v13 || !v12->bufferDeviceAddress || !v13->subgroupSizeControl) {
+        err = "vkd3d-proton's Vulkan device lacks buffer addresses / subgroup size control";
+        return false;
+    }
+    const struct { bool on; const char* n; } want[] = {
+        {f2->features.shaderInt64 != 0, "shaderInt64"}, {f2->features.shaderInt16 != 0, "shaderInt16"}, {f2->features.shaderFloat64 != 0, "shaderFloat64"},
+        {v11 && v11->storageBuffer16BitAccess, "storageBuffer16BitAccess"}, {v12->shaderFloat16 != 0, "shaderFloat16"},
+        {v12->vulkanMemoryModel != 0, "vulkanMemoryModel"}, {v12->vulkanMemoryModelDeviceScope != 0, "vulkanMemoryModelDeviceScope"},
+        {v12->shaderBufferInt64Atomics != 0, "shaderBufferInt64Atomics"}, {v13->computeFullSubgroups != 0, "computeFullSubgroups"},
+        {cm && cm->cooperativeMatrix, "cooperativeMatrix"}};
+    for (auto& w : want)
+        if (!w.on) note += (note.empty() ? "" : ", ") + std::string(w.n);
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(phys, &props);
+    if (props.vendorID != 0x1002) {
+        err = std::string("GPU ") + props.deviceName + " is not an AMD Radeon";
+        return false;
+    }
+    name = props.deviceName;
+    return init(vk_inst(nullptr, nullptr), phys, dev, nullptr, err);
+}
+
+Img VkHostGpu::d3d12_image(void* resource, uint32_t state) const {
+    Img t;
+    auto* r = static_cast<ID3D12Resource*>(resource);
+    UINT64 h = 0, off = 0;
+    VkFormat f = VK_FORMAT_UNDEFINED;
+    if (!r || FAILED(p_->vi->GetVulkanResourceInfo1(r, &h, &off, &f)) || !h) throw std::runtime_error("vkd3d-proton gave no Vulkan image for a texture");
+    VkImageLayout l = VK_IMAGE_LAYOUT_GENERAL;
+    p_->vi->GetVulkanImageLayout(r, D3D12_RESOURCE_STATES(state), &l);
+    t.res = reinterpret_cast<void*>(uintptr_t(h)), t.state = uint32_t(l), t.format = uint32_t(f);
+    return t;
+}
+#endif
+
+void VkHostGpu::pause() { p_->interop_end(); }
+
+void VkHostGpu::resume() {
+    if (p_->vi && p_->list && !p_->cb) p_->interop_begin();
+}
+
+bool VkHostGpu::init(const VkInst& vi, void* phys, void* dev, void* gdpa, std::string& err) {
     try {
         Impl& m = *p_;
+        m.vi_fns = vi;
         m.phys = static_cast<VkPhysicalDevice>(phys);
         m.dev = static_cast<VkDevice>(dev);
-        auto get = gdpa ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gdpa) : &vkGetDeviceProcAddr;
+        auto get = gdpa ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gdpa) : vi.GetDeviceProcAddr;
 #define OFG_VK_LOAD(n)                                                                                \
     if (!(m.n = reinterpret_cast<PFN_vk##n>(get(m.dev, "vk" #n))))                                    \
         throw std::runtime_error("no vk" #n " on the game's device");
@@ -348,13 +531,13 @@ bool VkHostGpu::init(void* phys, void* dev, void* gdpa, std::string& err) {
             if (g_exec.count(dev))
                 m.ir = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(get(m.dev, "vkGetPipelineExecutableInternalRepresentationsKHR"));
         }
-        vkGetPhysicalDeviceMemoryProperties(m.phys, &m.memp);
+        vi.GetPhysicalDeviceMemoryProperties(m.phys, &m.memp);
         VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(m.phys, &props);
+        vi.GetPhysicalDeviceProperties(m.phys, &props);
         m.push_max = std::min(256u, props.limits.maxPushConstantsSize);
         ts_freq_ = uint64_t(std::llround(1e9 / std::max(double(props.limits.timestampPeriod), 1e-3)));
         uint32_t nq = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(m.phys, &nq, nullptr);
+        vi.GetPhysicalDeviceQueueFamilyProperties(m.phys, &nq, nullptr);
         for (uint32_t i = 0; i < nq; ++i) m.families.push_back(i);
         VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, m.push_max};
         VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -378,7 +561,8 @@ void VkHostGpu::bind(void* cl, uint32_t slot) {
     for (size_t i = 0; i < m.grave.size();)
         if (m.grave[i].first <= m.binds) m.grave[i].second(), m.grave.erase(m.grave.begin() + ptrdiff_t(i));
         else ++i;
-    m.cb = static_cast<VkCommandBuffer>(cl);
+    if (m.vi) m.list = static_cast<ID3D12GraphicsCommandList*>(cl), m.interop_begin();
+    else m.cb = static_cast<VkCommandBuffer>(cl);
     slot_ = slot % kSlots;
     nquery_ = 0;
     lab_[slot_].clear();
@@ -386,13 +570,17 @@ void VkHostGpu::bind(void* cl, uint32_t slot) {
     // the game's writes and our last frame's, before anything here reads or writes
     m.full_barrier();
     if (!m.pend.empty()) {
-        for (auto& x : m.pend) {
+        // the zero fills, then the uploads that may land on the same buffers
+        bool fill = false;
+        for (auto& x : m.pend)
+            if (!x.src.res) m.CmdFillBuffer(m.cb, VkBuffer(x.dst.res), 0, VK_WHOLE_SIZE, 0), fill = true;
+        if (fill) m.mem_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (auto& x : m.pend)
             if (x.src.res) {
                 VkBufferCopy r{0, x.off, x.size};
                 m.CmdCopyBuffer(m.cb, VkBuffer(x.src.res), VkBuffer(x.dst.res), 1, &r);
                 m.bury([&m, b = x.src]() mutable { m.kill(b); });
-            } else m.CmdFillBuffer(m.cb, VkBuffer(x.dst.res), 0, VK_WHOLE_SIZE, 0);
-        }
+            }
         m.pend.clear();
         m.full_barrier();
     }
@@ -400,11 +588,13 @@ void VkHostGpu::bind(void* cl, uint32_t slot) {
 }
 
 void VkHostGpu::unbind() {
+    p_->interop_end();
+    p_->list = nullptr;
     p_->cb = VK_NULL_HANDLE;
     p_->bound = nullptr;
 }
 
-void* VkHostGpu::list() const { return p_->cb; }
+void* VkHostGpu::list() const { return p_->vi ? static_cast<void*>(p_->list) : p_->cb; }
 
 bool VkHostGpu::read_stamps(uint32_t slot, std::vector<uint64_t>& ts) {
     const size_t n = ts.size();
@@ -493,6 +683,7 @@ Kernel VkHostGpu::load(const std::string& path, uint32_t subgroup) {
             }
         }
     }
+    if (!mach_ && (mach_ = mach_of_device(m.vi_fns, m.phys)) != 0) mach_named_ = true;
     ++misses_;
     Kernel k;
     k.pso = pipe;

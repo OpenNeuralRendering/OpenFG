@@ -44,7 +44,7 @@ using onr_asi::log;
 
 namespace {
 
-constexpr const char* kVersion = "0.3.1";
+constexpr const char* kVersion = "0.3.2";
 constexpr unsigned kHandleBase = 0x4F464700;   // "OFG": away from OptiScaler's ids, OpenRR's 0x4F525200, OpenSR's 0x4F535200
 
 // As Streamline's DLSS-G hands its resources to the NGX feature
@@ -243,6 +243,8 @@ struct Feature {
     ID3D12Resource* last_bb = nullptr;
     uint32_t last_index = 0;
     uint32_t refused_in_row = 0;
+    bool gap = false;            // a real frame the runtime did not take: the next one starts without history
+    ULONGLONG last_eval = 0;     // tick at the end of the last Evaluate
     uint64_t evals = 0;
     double sum_real = 0, sum_gen = 0;
     uint32_t timed = 0;
@@ -381,7 +383,7 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const ngx::Param
     ngx::get_uint(p, "DLSSG.DepthInverted", inverted);
     ngx::get_uint(p, "DLSSG.Reset", reset);
     in.depth_inverted = inverted ? 1 : 0;
-    in.reset = reset ? 1 : 0;
+    in.reset = reset || f.gap ? 1 : 0;
     // DLSSG.MvecScale is Streamline's mvecScale times the render size
     float scale[2] = {};
     ngx::get_float(p, "DLSSG.MvecScaleX", scale[0]);
@@ -495,6 +497,7 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
     ++f->evals;
 
     if (index == 1) {
+        if (f->last_eval && GetTickCount64() - f->last_eval > 500) f->gap = true;   // the game stopped evaluating a while (menu, alt-tab)
         f->slot = f->real_frames++;
         f->slot_ready[f->slot % OFG_SLOTS] = false;
         const auto d = bb->GetDesc();
@@ -523,7 +526,8 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
         const OfgResult r = OfgRecordGenerateIndexed(f->ctx, list, f->slot % OFG_SLOTS, &tb, &to, index, count, &interp);
         after_generate(*f, r, index == 1);
         made = r == OFG_OK;
-    }
+        if (index == 1) f->gap = !made;
+    } else if (index == 1) f->gap = true;
     if (!made) copy(list, out, kOutputState, bb, kBackbufferState);   // building or a refused frame: the real frame again
     if (ID3D12Resource* real = resource(p, "DLSSG.OutputReal")) copy(list, real, kOutputState, bb, kBackbufferState);
     if (made && index == 1 && f->real_frames >= f->status_at) {
@@ -538,6 +542,7 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
                        row(ONR_T("Sharp warp"), o.sharp_warp ? (o.reflection_guard ? ONR_T("on, reflection guard on") : ONR_T("on")) : ONR_T("off")) +
                        weights_row());
     }
+    f->last_eval = GetTickCount64();
     if (f->evals <= 3 || f->evals % 6000 == 0)
         log("evaluate #%llu: index %u of %u, %s", (unsigned long long)f->evals, index, count, made ? "generated" : "real frame repeated");
     return true;

@@ -248,17 +248,13 @@ void watch() {
         if (open) {
             if (!g_window || !IsWindow(g_window)) {
                 g_window = game_window();
-                if (g_window) {
-                    g_previous = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&window_proc)));
+                if (g_window) {   // g_previous set first: a message may arrive as soon as the new procedure is in
+                    g_previous = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(g_window, GWLP_WNDPROC));
+                    SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&window_proc));
                     log("sidebar: input comes from the game's window");
                 }
             }
             State s;
-            {
-                std::lock_guard<std::mutex> l(g_state_m);
-                s.wheel = g_state.wheel, s.chars_written = g_state.chars_written;
-                std::memcpy(s.chars, g_state.chars, sizeof s.chars);
-            }
             if (g_window) {
                 CURSORINFO ci{};
                 ci.cbSize = sizeof ci;
@@ -274,7 +270,9 @@ void watch() {
                             (s.keys[0] & (1u << VK_MBUTTON) ? 4u : 0u);
                 s.have_window = true;
             }
-            std::lock_guard<std::mutex> l(g_state_m);
+            std::lock_guard<std::mutex> l(g_state_m);   // wheel and chars are window_proc's: kept as they are now
+            s.wheel = g_state.wheel, s.chars_written = g_state.chars_written;
+            std::memcpy(s.chars, g_state.chars, sizeof s.chars);
             g_state = s;
         }
         Sleep(open ? 4 : 50);

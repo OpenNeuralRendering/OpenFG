@@ -82,13 +82,14 @@ void inits(const Api& a) {
     const wchar_t* path = L"C:\\features";
     const ngx::FeatureCommonInfo ci{{&path, 1}, nullptr};
     int n = paths();
-    auto after = [&](const char* name, ngx::Result r) {
-        const bool ok = r == ngx::kSuccess && seen()->version == 0x15 && seen()->info == &ci && paths() == ++n;
+    auto after = [&](const char* name, ngx::Result r, bool with_info = true) {
+        const ngx::FeatureCommonInfo* info = with_info ? &ci : nullptr;
+        const bool ok = r == ngx::kSuccess && seen()->version == 0x15 && seen()->info == info && paths() == (info ? ++n : n);
         printf("  %s: %s\n", name, ok ? "ok" : "FAIL");
         g_fail += !ok;
     };
     auto get = [&](const char* name) { return GetProcAddress(a.host, name); };
-    after("Init", reinterpret_cast<ngx::PfnInit>(get("NVSDK_NGX_D3D12_Init"))(1, L".", nullptr, &ci, 0x15));
+    after("Init", reinterpret_cast<ngx::PfnInit>(get("NVSDK_NGX_D3D12_Init"))(1, L".", nullptr, 0x15), false);
     after("Init_Ext", reinterpret_cast<ngx::PfnInitExt>(get("NVSDK_NGX_D3D12_Init_Ext"))(1, L".", nullptr, 0x15, &ci));
     after("Init_with_ProjectID",
           reinterpret_cast<ngx::PfnInitProject>(get("NVSDK_NGX_D3D12_Init_with_ProjectID"))("p", 0, "1", L".", nullptr, &ci, 0x15));
@@ -162,6 +163,11 @@ void official(const std::wstring& dir) {
     // an unknown handle id in the mod's range is the host's business
     ngx::Handle fake{0x4F53FFFFu};
     CHECK(a.evaluate(nullptr, &fake, p, nullptr) == ngx::kFeatureNotFound);
+
+    // Shutdown1 passes the remaining count pointer through to the host
+    unsigned int left = 0;
+    auto shutdown1 = reinterpret_cast<ngx::PfnShutdown1>(GetProcAddress(a.host, "NVSDK_NGX_D3D12_Shutdown1"));
+    CHECK(shutdown1 && shutdown1(nullptr, &left) == ngx::kSuccess && left == 1);
 }
 
 void fork(const std::wstring& dir) {

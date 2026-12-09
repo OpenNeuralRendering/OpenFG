@@ -42,10 +42,7 @@ NGX NVSDK_NGX_D3D12_Init_Ext(unsigned long long, const wchar_t*, ID3D12Device*, 
     if (info) g_counts[5] += int(info->PathListInfo.Length);
     return ngx::kSuccess;
 }
-NGX NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device*, const ngx::FeatureCommonInfo* info, int) {
-    if (info) g_counts[5] += int(info->PathListInfo.Length);
-    return ngx::kSuccess;
-}
+NGX NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device*, int) { return ngx::kSuccess; }
 NGX NVSDK_NGX_D3D12_GetCapabilityParameters(ngx::Parameter** out) {
     if (!out) return ngx::kInvalidParameter;
     auto* p = new TestParams;

@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 
 namespace onr_asi {
 namespace ngx {
@@ -67,6 +68,7 @@ struct Entry {
 NgxFeature g_f{};
 std::mutex g_m;
 std::map<unsigned int, std::unique_ptr<Entry>> g_entries;   // by handle id
+std::set<ngx::Handle*> g_shut;   // handles of features gone with a Shutdown, kept until the game releases them
 unsigned int g_next = 0;
 std::atomic<bool> g_on{true};
 NgxInit g_init;
@@ -94,9 +96,9 @@ void note_init(const wchar_t* data_path, ID3D12Device* device, const ngx::Featur
             if (const wchar_t* p = info->PathListInfo.Path[i]) g_init.feature_paths.emplace_back(p);
 }
 
-ngx::Result __cdecl hk_init(unsigned long long app, const wchar_t* path, ID3D12Device* dev, const ngx::FeatureCommonInfo* info, int ver) {
-    note_init(path, dev, info);
-    return o_init(app, path, dev, info, ver);
+ngx::Result __cdecl hk_init(unsigned long long app, const wchar_t* path, ID3D12Device* dev, int ver) {
+    note_init(path, dev, nullptr);
+    return o_init(app, path, dev, ver);
 }
 
 ngx::Result __cdecl hk_init_ext(unsigned long long app, const wchar_t* path, ID3D12Device* dev, int ver, const ngx::FeatureCommonInfo* info) {
@@ -111,8 +113,8 @@ ngx::Result __cdecl hk_init_project(const char* id, int engine, const char* ev, 
     return o_init_project(id, engine, ev, path, dev, info, ver);
 }
 
-// OptiScaler's own Init_ProjectID export passes the SDK version before the feature
-// info (Init_with_ProjectID is the other way around), so it needs a signature of its own.
+// OptiScaler's own Init_ProjectID export passes the SDK version before the feature info (Init_with_ProjectID is the
+// other way around), so it needs a signature of its own.
 ngx::Result __cdecl hk_init_project2(const char* id, int engine, const char* ev, const wchar_t* path, ID3D12Device* dev,
                                      int ver, const ngx::FeatureCommonInfo* info) {
     note_init(path, dev, info);
@@ -244,6 +246,10 @@ ngx::Result __cdecl hk_release(ngx::Handle* h) {
     std::unique_ptr<Entry> e;
     {
         std::lock_guard<std::mutex> l(g_m);
+        if (g_shut.erase(h)) {   // released after the Shutdown: nothing of it is left on either side
+            delete h;
+            return ngx::kSuccess;
+        }
         auto it = h ? g_entries.find(h->Id) : g_entries.end();
         if (it != g_entries.end() && it->second->handle == h) {
             e = std::move(it->second);
@@ -263,11 +269,10 @@ void release_all() {
     {
         std::lock_guard<std::mutex> l(g_m);
         all.swap(g_entries);
+        for (auto& [id, e] : all) g_shut.insert(e->handle);   // the game may still release it
     }
-    for (auto& [id, e] : all) {
-        if (e->ctx) g_f.release(e->ctx);
-        delete e->handle;   // host features go with the host's own shutdown
-    }
+    for (auto& [id, e] : all)
+        if (e->ctx) g_f.release(e->ctx);   // host features go with the host's own shutdown
 }
 
 ngx::Result __cdecl hk_shutdown() {
@@ -275,9 +280,9 @@ ngx::Result __cdecl hk_shutdown() {
     return o_shutdown();
 }
 
-ngx::Result __cdecl hk_shutdown1(ID3D12Device* dev) {
+ngx::Result __cdecl hk_shutdown1(ID3D12Device* dev, unsigned int* remaining) {
     release_all();
-    return o_shutdown1(dev);
+    return o_shutdown1(dev, remaining);
 }
 
 template <class T, class D>

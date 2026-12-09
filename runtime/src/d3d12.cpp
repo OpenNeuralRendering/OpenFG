@@ -6,6 +6,8 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
 
 #include "gpu.hpp"
 
@@ -87,6 +89,35 @@ constexpr char kCacheMagic[8] = {'O', 'F', 'G', 'E', 'L', 'F', '1', 0};
 
 }  // namespace
 
+RealAdapterInfo query_real_adapter_info(const uint8_t luid[8]) {
+    RealAdapterInfo out;
+    D3DKMT_OPENADAPTERFROMLUID open{};
+    memcpy(&open.AdapterLuid, luid, 8);
+    if (D3DKMTOpenAdapterFromLuid(&open) != 0) return out;
+    D3DKMT_QUERYADAPTERINFO q{};
+    q.hAdapter = open.hAdapter;
+    D3DKMT_QUERY_DEVICE_IDS ids{};
+    q.Type = KMTQAITYPE_PHYSICALADAPTERDEVICEIDS;
+    q.pPrivateDriverData = &ids;
+    q.PrivateDriverDataSize = sizeof ids;
+    if (D3DKMTQueryAdapterInfo(&q) == 0 && ids.DeviceIds.VendorID) {
+        out.ok = true;
+        out.vendor_id = ids.DeviceIds.VendorID, out.device_id = ids.DeviceIds.DeviceID, out.rev_id = ids.DeviceIds.RevisionID;
+    }
+    D3DKMT_ADAPTERREGISTRYINFO reg{};
+    q.Type = KMTQAITYPE_ADAPTERREGISTRYINFO;
+    q.pPrivateDriverData = &reg;
+    q.PrivateDriverDataSize = sizeof reg;
+    if (D3DKMTQueryAdapterInfo(&q) == 0) {
+        reg.AdapterString[MAX_PATH - 1] = 0;
+        char b[256];
+        if (WideCharToMultiByte(CP_UTF8, 0, reg.AdapterString, -1, b, sizeof b, nullptr, nullptr)) out.name = b;
+    }
+    D3DKMT_CLOSEADAPTER close{open.hAdapter};
+    D3DKMTCloseAdapter(&close);
+    return out;
+}
+
 // Vulkan (XGL) user data: entry 0 global table, entries 1..64 push constant dwords 0..63, entry 65 descriptor set 0;
 // entries at or past the spill threshold are read from the spill table at byte 4 * entry. D3D12: entries 0..3 are
 // the driver's and root parameter 0 starts at entry 4. Root constants = push dwords 3..60 (entries 4..61 as in
@@ -94,6 +125,16 @@ constexpr char kCacheMagic[8] = {'O', 'F', 'G', 'E', 'L', 'F', '1', 0};
 // FASE9/FASE10, unchanged).
 std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
     std::vector<uint8_t> e = vk;
+    // every read inside the ELF (it comes from the driver or from the cache on disk)
+    auto need = [&](uint64_t at, uint64_t n) {
+        if (at > e.size() || n > e.size() - at) throw std::runtime_error("ELF: truncated");
+    };
+    auto rd = [&](uint64_t at, int n) {
+        need(at, n);
+        uint64_t v = 0;
+        memcpy(&v, e.data() + at, n);
+        return v;
+    };
     auto find = [&](const char* key, size_t n) {
         auto k = reinterpret_cast<const uint8_t*>(key);
         auto it = std::search(e.begin(), e.end(), k, k + n);
@@ -101,24 +142,23 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         return size_t(it - e.begin()) + n;
     };
     size_t t = find("\xb0.spill_threshold", 17);
+    need(t, 3);
     const uint32_t thr = e[t] < 0x80 ? e[t] : e[t] == 0xcc ? e[t + 1] : e[t] == 0xcd ? uint32_t(e[t + 1] << 8 | e[t + 2]) : 0;
     if (thr <= 3) {
-        auto rd = [&](size_t at, int n) {
-            uint64_t v = 0;
-            if (at + n > e.size()) throw std::runtime_error("ELF: truncated");
-            memcpy(&v, e.data() + at, n);
-            return v;
-        };
         const uint64_t shoff = rd(0x28, 8);
         const uint32_t shsize = uint32_t(rd(0x3a, 2)), shnum = uint32_t(rd(0x3c, 2)), shstr = uint32_t(rd(0x3e, 2));
-        const uint64_t names = rd(shoff + uint64_t(shstr) * shsize + 0x18, 8);
+        if (shsize < 0x40 || shstr >= shnum) throw std::runtime_error("ELF: bad section table");
+        need(shoff, uint64_t(shnum) * shsize);
+        const uint64_t names = rd(shoff + uint64_t(shstr) * shsize + 0x18, 8), names_size = rd(shoff + uint64_t(shstr) * shsize + 0x20, 8);
+        need(names, names_size);
         bool text = false;
         for (uint32_t s = 0; s < shnum; ++s) {
             const uint64_t h = shoff + uint64_t(s) * shsize;
-            const char* nm = reinterpret_cast<const char*>(e.data() + names + rd(h, 4));
-            if (strcmp(nm, ".text")) continue;
+            const uint64_t nm = rd(h, 4);
+            if (nm >= names_size || names_size - nm < 6 || memcmp(e.data() + names + nm, ".text", 6)) continue;
             text = true;
             const uint64_t off = rd(h + 0x18, 8), size = rd(h + 0x20, 8);
+            need(off, size);
             for (uint64_t a = off; a + 8 <= off + size; a += 4) {
                 const uint32_t w0 = uint32_t(rd(a, 4)), w1 = uint32_t(rd(a + 4, 4));
                 const uint32_t imm = w1 & 0xffffff;
@@ -129,11 +169,13 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         if (!text) throw std::runtime_error("ELF: no .text");
     }
     size_t i = find("\xb2.user_data_reg_map", 19);
+    need(i, 3);
     if (e[i] != 0xdc) throw std::runtime_error("ELF: reg map is not an array16");
     uint32_t n = (e[i + 1] << 8) | e[i + 2];
     i += 3;
     for (uint32_t s = 0; s < n; ++s) {
-        if (e[i] == 0xce) { i += 5; continue; }
+        need(i, 1);
+        if (e[i] == 0xce) { need(i, 5), i += 5; continue; }
         uint8_t v = e[i];
         if (v >= 0x80) throw std::runtime_error("ELF: reg map entry is not a fixint");
         if (v >= 1 && v <= 3) e[i] = uint8_t(62 + (v - 1));
@@ -141,6 +183,7 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         ++i;
     }
     i = find("\xb0.user_data_limit", 17);
+    need(i, 1);
     if (e[i] >= 0x80) throw std::runtime_error("ELF: user_data_limit is not a fixint");
     e[i] = uint8_t(4 + kRootDwords);
     return e;
@@ -150,7 +193,7 @@ void elf_threads(const std::vector<uint8_t>& e, uint32_t t[3]) {
     const char key[] = "\xb7.threadgroup_dimensions";
     auto k = reinterpret_cast<const uint8_t*>(key);
     auto it = std::search(e.begin(), e.end(), k, k + 24);
-    if (it == e.end() || it + 32 > e.end() || it[24] != 0x93) throw std::runtime_error("ELF: no threadgroup_dimensions");
+    if (it == e.end() || e.end() - it < 25 + 9 || it[24] != 0x93) throw std::runtime_error("ELF: no threadgroup_dimensions");   // 3 x up to 3 bytes
     for (int d = 0, i = 25; d < 3; ++d) {
         uint8_t c = it[i];
         uint32_t v = c < 0x80 ? c : c == 0xcc ? it[i + 1] : c == 0xcd ? uint32_t(it[i + 1] << 8 | it[i + 2]) : 0;
@@ -177,11 +220,12 @@ D3dGpu::~D3dGpu() {
     release(dev_);
 }
 
-bool D3dGpu::init(ID3D12Device* dev, VkCompiler* compiler, const std::wstring& cache_dir, std::string& err) {
+bool D3dGpu::init(ID3D12Device* dev, const RealAdapterInfo& adapter, const std::wstring& cache_dir, std::string& err) {
     try {
         dev_ = dev;
         dev_->AddRef();
-        compiler_ = compiler;
+        const LUID luid = dev_->GetAdapterLuid();
+        memcpy(luid_, &luid, 8);
         HMODULE umd = GetModuleHandleA("amdxc64.dll");
         auto create = umd ? reinterpret_cast<HRESULT(__cdecl*)(IUnknown*, REFIID, void**)>(GetProcAddress(umd, "AmdExtD3DCreateInterface")) : nullptr;
         if (!create) throw std::runtime_error("amdxc64.dll (the AMD D3D12 driver) has no AmdExtD3DCreateInterface");
@@ -203,8 +247,17 @@ bool D3dGpu::init(ID3D12Device* dev, VkCompiler* compiler, const std::wstring& c
             }
             fac->Release();
         }
-        std::string key = compiler_->name + "|" + std::to_string(compiler_->driver_version) + "|" + compiler_->driver_info + "|" +
-                          std::to_string(umd_ver.QuadPart) + "|patch 1";
+        // the ELF cache key without a Vulkan device: the kernel driver's PCI ids and the D3D12 driver version (the
+        // driver that takes the ELF). Without D3DKMT, the Vulkan compiler's name and driver as before.
+        std::string key;
+        if (adapter.ok) {
+            char ids[64];
+            snprintf(ids, sizeof ids, "pci %04x:%04x:%02x|", adapter.vendor_id, adapter.device_id, adapter.rev_id);
+            key = ids + std::to_string(umd_ver.QuadPart) + "|patch 1";
+        } else {
+            key = compiler()->name + "|" + std::to_string(compiler_->driver_version) + "|" + compiler_->driver_info + "|" +
+                  std::to_string(umd_ver.QuadPart) + "|patch 1";
+        }
         if (!cache_dir.empty()) cache_ = cache_dir + L"\\elf-" + std::filesystem::path(hex(fnv(key.data(), key.size()))).wstring();
 
         D3D12_ROOT_PARAMETER rp{};
@@ -213,7 +266,14 @@ bool D3dGpu::init(ID3D12Device* dev, VkCompiler* compiler, const std::wstring& c
         D3D12_ROOT_SIGNATURE_DESC rsd{1, &rp};
         ID3DBlob *blob = nullptr, *msg = nullptr;
         check(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &msg), "D3D12SerializeRootSignature");
-        hr = dev_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs_));
+        // made on the device under any wrapper (a heap's GetDevice), so the ELF pipelines get a root signature the
+        // driver made, not a layer's
+        D3D12_HEAP_DESC hd{D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+        ID3D12Heap* heap = nullptr;
+        ID3D12Device* native = nullptr;
+        if (SUCCEEDED(dev_->CreateHeap(&hd, IID_PPV_ARGS(&heap)))) heap->GetDevice(IID_PPV_ARGS(&native)), heap->Release();
+        hr = (native ? native : dev_)->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs_));
+        release(native);
         blob->Release();
         if (msg) msg->Release();
         check(hr, "CreateRootSignature");
@@ -239,6 +299,16 @@ bool D3dGpu::init(ID3D12Device* dev, VkCompiler* compiler, const std::wstring& c
     }
 }
 
+VkCompiler* D3dGpu::compiler() {
+    if (!compiler_) {
+        auto c = std::make_unique<VkCompiler>();
+        std::string e;
+        if (!c->init(luid_, e)) throw std::runtime_error("Vulkan compiler: " + e);
+        compiler_ = std::move(c);
+    }
+    return compiler_.get();
+}
+
 void D3dGpu::wait_own() {
     if (fence_->GetCompletedValue() >= fv_) return;
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -248,10 +318,11 @@ void D3dGpu::wait_own() {
 }
 
 void D3dGpu::begin_own() {
-    own_m_.lock();
+    std::unique_lock<std::mutex> l(own_m_);
     check(ca_->Reset(), "CommandAllocator::Reset");
     check(own_->Reset(ca_, nullptr), "CommandList::Reset");
     bind(own_, kSlots - 1);
+    l.release();   // submit_own unlocks
 }
 
 void D3dGpu::submit_own() {
@@ -325,14 +396,14 @@ void D3dGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t of
     up->Map(0, nullptr, &p);
     memcpy(p, src, size_t(size));
     up->Unmap(0, nullptr);
-    begin_own();
-    auto* r = static_cast<ID3D12Resource*>(b.res);
-    D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    own_->ResourceBarrier(1, &t);
-    own_->CopyBufferRegion(r, off, up, 0, size);
-    std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
-    own_->ResourceBarrier(1, &t);
     try {
+        begin_own();
+        auto* r = static_cast<ID3D12Resource*>(b.res);
+        D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        own_->ResourceBarrier(1, &t);
+        own_->CopyBufferRegion(r, off, up, 0, size);
+        std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        own_->ResourceBarrier(1, &t);
         submit_own();
     } catch (...) {
         up->Release();
@@ -343,14 +414,14 @@ void D3dGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t of
 
 void D3dGpu::download(const Buffer& b, void* dst, uint64_t size, uint64_t off) {
     ID3D12Resource* rb = buffer(dev_, size, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
-    begin_own();
-    auto* r = static_cast<ID3D12Resource*>(b.res);
-    D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    own_->ResourceBarrier(1, &t);
-    own_->CopyBufferRegion(rb, 0, r, off, size);
-    std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
-    own_->ResourceBarrier(1, &t);
     try {
+        begin_own();
+        auto* r = static_cast<ID3D12Resource*>(b.res);
+        D3D12_RESOURCE_BARRIER t = transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        own_->ResourceBarrier(1, &t);
+        own_->CopyBufferRegion(rb, 0, r, off, size);
+        std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
+        own_->ResourceBarrier(1, &t);
         submit_own();
     } catch (...) {
         rb->Release();
@@ -427,7 +498,7 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgro
             return std::vector<uint8_t>(d.begin() + 16, d.end());
         }
     }
-    std::vector<uint8_t> elf = compiler_->pipeline_elf(spv_path, subgroup);
+    std::vector<uint8_t> elf = compiler()->pipeline_elf(spv_path, subgroup);
     if (elf.empty()) throw std::runtime_error("the Vulkan driver gave no pipeline ELF for " + spv_path);
     ++misses_;
     if (!file.empty()) {

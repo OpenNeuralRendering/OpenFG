@@ -18,7 +18,23 @@ layout(push_constant, scalar) uniform P {
     float pw;       // HDR paper white of the SDR-like space, scRGB units (2.5 = 200 nits)
 } p;
 
-const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4;
+const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RGB9E5 = 13;
+
+// DXGI_FORMAT_R9G9B9E5_SHAREDEXP / VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 encoder (OpenGL/DXGI spec)
+uint encode_rgb9e5(vec3 c) {
+    const float MAX_VAL = 65408.0;   // 511 * 2^(31 - 24)
+    vec3 v = clamp(mix(c, vec3(0.0), isnan(c)), 0.0, MAX_VAL);
+    float mx = max(v.r, max(v.g, v.b));
+    if (mx <= 0.0) return 0u;
+    int exp_s = clamp(int(floor(log2(mx))) + 16, 0, 31);
+    float denom = exp2(float(exp_s - 24));
+    if (int(floor(mx / denom + 0.5)) >= 512) {
+        exp_s = min(exp_s + 1, 31);
+        denom = exp2(float(exp_s - 24));
+    }
+    uvec3 m = min(uvec3(floor(v / denom + 0.5)), uvec3(511u));
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(exp_s) << 27);
+}
 
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
@@ -35,16 +51,14 @@ void main() {
     uint o = uint(y) * p.pitch;
     if (p.mode == 2) {
         vec3 c = V4Buf(p.bb).v[i].rgb;
-        if (p.xfer == 5) c = p.pw != PW ? work_to_hdr10_pw(c, p.pw) : work_to_hdr10(c);   // RGB10A2 HDR10: back to PQ codes, packed below
-        if (p.xfer != 0 && p.xfer != 5) {
-            c = p.pw != PW ? work_to_scrgb_pw(c, p.xfer, p.pw) : work_to_scrgb(c, p.xfer);
+        if (p.xfer == 5) c = p.pw != PW ? work_to_hdr10_pw(c, p.pw) : work_to_hdr10(c);   // RGB10A2 HDR10: back to PQ codes
+        else if (p.xfer != 0) c = p.pw != PW ? work_to_scrgb_pw(c, p.xfer, p.pw) : work_to_scrgb(c, p.xfer);
+        if (p.fmt == F_RGBA16F) {
             uint q = (o >> 2) + 2u * uint(x);
             UBuf(p.dst).v[q] = packHalf2x16(c.xy);
             UBuf(p.dst).v[q + 1u] = packHalf2x16(vec2(c.z, 1.0));
-        } else if (p.fmt == F_RGBA16F) {
-            uint q = (o >> 2) + 2u * uint(x);
-            UBuf(p.dst).v[q] = packHalf2x16(c.xy);
-            UBuf(p.dst).v[q + 1u] = packHalf2x16(vec2(c.z, 1.0));
+        } else if (p.fmt == F_RGB9E5) {
+            UBuf(p.dst).v[(o >> 2) + uint(x)] = encode_rgb9e5(c);
         } else {
             uvec3 k = uvec3(roundEven(clamp(c, 0.0, 1.0) * 1023.0));
             UBuf(p.dst).v[(o >> 2) + uint(x)] = k.x | (k.y << 10) | (k.z << 20) | 0xC0000000u;
@@ -65,5 +79,7 @@ void main() {
         uint q = (o >> 2) + 2u * uint(x);
         UBuf(p.dst).v[q] = packHalf2x16(vec2(float(r), float(g)) / 255.0);
         UBuf(p.dst).v[q + 1u] = packHalf2x16(vec2(float(b) / 255.0, 1.0));
+    } else if (p.fmt == F_RGB9E5) {
+        UBuf(p.dst).v[(o >> 2) + uint(x)] = encode_rgb9e5(vec3(float(r), float(g), float(b)) / 255.0);
     }
 }

@@ -156,7 +156,7 @@ struct Host {
     ID3D12Resource* tex(uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_STATES st) {
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                               f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         ID3D12Resource* r = nullptr;
         check(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)), "texture");
         return r;
@@ -289,6 +289,7 @@ int main(int argc, char** argv) {
         if (const char* f = getenv("OFG_VAL_FMT")) {
             if (!strcmp(f, "rgba16f")) cf = DXGI_FORMAT_R16G16B16A16_FLOAT, cb = 8;
             else if (!strcmp(f, "rgb10a2")) cf = DXGI_FORMAT_R10G10B10A2_UNORM;
+            else if (!strcmp(f, "rgb9e5")) cf = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;   // no UAV: the outputs are copy destinations only
         }
         const auto RT = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         // OFG_VAL_UIFMT=bgra8: the UI texture as B8G8R8A8_TYPELESS (UE4 games through Streamline), raw files in BGRA order
@@ -297,7 +298,14 @@ int main(int argc, char** argv) {
                        *ui = h.tex(W, H, uf, RT), *dp = h.tex(RW, RH, DXGI_FORMAT_R32_FLOAT, RT),
                        *mv = h.tex(RW, RH, DXGI_FORMAT_R16G16_FLOAT, RT);
         std::vector<ID3D12Resource*> outs;
-        for (int k = 0; k < N; ++k) outs.push_back(h.tex(W, H, cf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        const auto OS = cf == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // OFG_VAL_OUTFMT=rgba16f|rgb10a2|rgba8: the outputs in a format other than the backbuffer's; frame 0's generate
+        // must be refused (plain and indexed, index 1 and 2) before anything is recorded, then the run stops
+        DXGI_FORMAT of = cf;
+        const char* ofe = getenv("OFG_VAL_OUTFMT");
+        if (ofe) of = !strcmp(ofe, "rgba16f") ? DXGI_FORMAT_R16G16B16A16_FLOAT : !strcmp(ofe, "rgb10a2") ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+        for (int k = 0; k < N; ++k) outs.push_back(h.tex(W, H, of, ofe ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : OS));
+        bool refused = true;
         OfgCreateInfo ci{sizeof ci, h.dev, W, H, uint32_t(cf), dll.c_str(), sd.c_str(), cd.c_str(), logfn, preset()};
         OfgContext* ctx = nullptr;
         auto t0 = std::chrono::steady_clock::now();
@@ -326,7 +334,7 @@ int main(int argc, char** argv) {
             in.reset = f == 0;
             OfgGenerateDesc g{sizeof g};
             g.backbuffer = {bb, uint32_t(RT)};
-            for (int k = 0; k < N; ++k) g.outputs[k] = {outs[k], uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+            for (int k = 0; k < N; ++k) g.outputs[k] = {outs[k], uint32_t(OS)};
             g.count = uint32_t(N);
             // "f,candidate_blend,ui_recompose;...": OfgSetOptions before frame f (options changed on the live context)
             for (const char* p = getenv("OFG_VAL_SET"); p; p = strchr(p, ';') ? strchr(p, ';') + 1 : nullptr) {
@@ -336,12 +344,27 @@ int main(int argc, char** argv) {
                 if (load && sscanf(p, "%d,%f,%u", &at, &cb, &ur) == 3 && at == f) OfgSetOptions(ctx, cb, ur);
             }
             h.begin();
-            if (OfgRecordFrameInputs(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &in) != OFG_OK) throw std::runtime_error(std::string("inputs: ") + OfgGetLastError(ctx));
+            // a frame whose inputs are not given (refused, as OpenFG.asi then skips its index 1 too)
+            const bool skip = getenv("OFG_VAL_SKIP") && atoi(getenv("OFG_VAL_SKIP")) == f;
+            if (!skip && OfgRecordFrameInputs(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &in) != OFG_OK) throw std::runtime_error(std::string("inputs: ") + OfgGetLastError(ctx));
             uint32_t interp = 0;
+            if (ofe) {
+                const OfgResult r[3] = {OfgRecordGenerate(ctx, h.cl, 0, &g, &interp),
+                                        OfgRecordGenerateIndexed(ctx, h.cl, 0, &g.backbuffer, &g.outputs[0], 1, uint32_t(N), &interp),
+                                        N > 1 ? OfgRecordGenerateIndexed(ctx, h.cl, 0, &g.backbuffer, &g.outputs[1], 2, uint32_t(N), &interp) : OFG_BAD_ARGS};
+                const std::string e = OfgGetLastError(ctx);
+                for (OfgResult x : r) refused = refused && x == OFG_BAD_ARGS;
+                refused = refused && e.find("format") != std::string::npos;
+                printf("output format %d, backbuffer %d: generate %d, indexed 1 %d, indexed 2 %d (%s) -> %s\n", int(of), int(cf), int(r[0]),
+                       int(r[1]), int(r[2]), e.c_str(), refused ? "refused" : "FAIL");
+                h.submit();   // the frame's inputs only
+                return 0u;
+            }
             if (getenv("OFG_VAL_INDEXED")) {   // one Evaluate per generated frame, each on its own list (a DLSS-FG host)
                 const int drop = getenv("OFG_VAL_DROP") ? atoi(getenv("OFG_VAL_DROP")) : -1;   // frame whose last call is lost
                 for (int k = 1; k <= N; ++k) {
                     if (f == drop && k == N && N > 1) break;
+                    if (skip && k == 1) { h.submit(); continue; }
                     if (k > 1) h.begin();
                     uint32_t it = 0;
                     if (OfgRecordGenerateIndexed(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &g.backbuffer, &g.outputs[k - 1], uint32_t(k), uint32_t(N), &it) != OFG_OK)
@@ -364,11 +387,18 @@ int main(int argc, char** argv) {
             h.submit();
             return interp;
         };
+        if (ofe) {
+            frame(0, true);
+            OfgDestroy(ctx);
+            h.wait(h.fv);
+            h.debug_report();
+            return refused ? 0 : 1;
+        }
         for (int f = 0; f <= frames; ++f) {
             uint32_t interp = frame(f, true);
             if (save.count(f))
                 for (int k = 0; k < N; ++k) {
-                    auto px = h.download(outs[k], cb, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    auto px = h.download(outs[k], cb, OS);
                     char n[64];
                     snprintf(n, sizeof n, "/f%04d_g%d.rgba8", f, k + 1);
                     std::ofstream(odir + n, std::ios::binary).write(px.data(), std::streamsize(px.size()));

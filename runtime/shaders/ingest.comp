@@ -15,11 +15,17 @@ layout(push_constant, scalar) uniform P {
     float pw;   // HDR paper white of the SDR-like space, scRGB units (2.5 = 200 nits)
 } p;
 
-// formats (runtime.cpp kFormats)
+// formats (runtime.cpp Fmt)
 const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RG16F = 5, F_RG32F = 6, F_R32F = 7, F_R16F = 8,
-          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12;
+          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12, F_RGB9E5 = 13;
 
 uint ld(uint byte_off) { return UBuf(p.src).v[byte_off >> 2]; }
+// DXGI_FORMAT_R9G9B9E5_SHAREDEXP / VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: 9-bit RGB mantissas + 5-bit shared exponent (bias 15)
+vec3 decode_rgb9e5(uint w) {
+    int e = int(w >> 27) - 24;   // 15 (bias) + 9 (mantissa bits)
+    float scale = exp2(float(e));
+    return vec3(float(w & 511u), float((w >> 9) & 511u), float((w >> 18) & 511u)) * scale;
+}
 // unsigned small floats (5-bit exponent): normal, denormal (exponent 0), inf/nan (31) as f32 inf/nan
 float f11(uint v) {
     uint e = v >> 6, m = v & 63u;
@@ -65,6 +71,8 @@ void main() {
     } else if (p.fmt == F_R11G11B10F) {
         uint w = ld(row + uint(sx) * 4u);
         v.xyz = vec3(f11(w & 2047u), f11((w >> 11) & 2047u), f10(w >> 22));
+    } else if (p.fmt == F_RGB9E5) {
+        v.xyz = decode_rgb9e5(ld(row + uint(sx) * 4u));
     } else if (p.fmt == F_D24) {
         v.x = fdiv(float(ld(row + uint(sx) * 4u) & 0xFFFFFFu), 16777215.0);
     } else if (p.fmt == F_RGBA32F) {

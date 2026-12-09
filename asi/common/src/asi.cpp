@@ -15,6 +15,15 @@
 #include <vector>
 
 namespace onr_asi {
+
+std::wstring widen(const char* s) {
+    if (!s || !*s) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    std::wstring w(size_t(n > 0 ? n - 1 : 0), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
+    return w;
+}
+
 namespace {
 
 Host g_host;
@@ -31,12 +40,15 @@ std::string narrow(const std::wstring& w) {
     return s;
 }
 
-std::wstring widen(const char* s) {
-    if (!s || !*s) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-    std::wstring w(size_t(n > 0 ? n - 1 : 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
-    return w;
+// GetPrivateProfileStringW reads an .ini without a UTF-16 BOM in the ANSI code page, so a UTF-8 one comes back as its
+// bytes in that code page: those bytes are taken back and kept when they are valid UTF-8
+std::string profile_value(const wchar_t* v) {
+    char b[2048];
+    BOOL lossy = FALSE;
+    const int n = WideCharToMultiByte(CP_ACP, 0, v, -1, b, sizeof b, nullptr, &lossy);
+    std::string s = n > 0 && !lossy && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b, -1, nullptr, 0) ? std::string(b) : narrow(v);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s;
 }
 
 std::wstring module_path(HMODULE m) {
@@ -186,9 +198,7 @@ std::string ini_string(const char* section, const char* key, const char* fallbac
     wchar_t v[512] = {};
     GetPrivateProfileStringW(widen(section).c_str(), widen(key).c_str(), L"\x01", v, 512, ini_path().c_str());
     if (v[0] == 1) return fallback ? fallback : "";
-    std::string s = narrow(v);
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
-    return s;
+    return profile_value(v);
 }
 
 bool ini_bool(const char* section, const char* key, bool fallback) {
@@ -215,8 +225,7 @@ std::string host_ini_string(const char* section, const char* key) {
     wchar_t v[512] = {};
     const std::wstring p = g_host.dir + L"\\OptiScaler.ini";
     GetPrivateProfileStringW(widen(section).c_str(), widen(key).c_str(), L"", v, 512, p.c_str());
-    std::string s = narrow(v);
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    const std::string s = profile_value(v);
     return s == "auto" ? std::string() : s;
 }
 

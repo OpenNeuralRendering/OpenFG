@@ -82,8 +82,8 @@ bool get_int(const Parameter* p, const char* key, int& v);
 bool get_float(const Parameter* p, const char* key, float& v);
 ID3D12Resource* get_d3d12(const Parameter* p, const char* key);   // void* or ID3D12Resource*, whichever the game set
 
-using PfnInit = Result(__cdecl*)(unsigned long long app_id, const wchar_t* data_path, ID3D12Device* device,
-                                 const FeatureCommonInfo* info, int sdk_version);
+// The runtime's Init export has no feature info (only the SDK lib's Init does).
+using PfnInit = Result(__cdecl*)(unsigned long long app_id, const wchar_t* data_path, ID3D12Device* device, int sdk_version);
 using PfnInitExt = Result(__cdecl*)(unsigned long long app_id, const wchar_t* data_path, ID3D12Device* device,
                                     int sdk_version, const FeatureCommonInfo* info);
 using PfnInitProject = Result(__cdecl*)(const char* project_id, int engine, const char* engine_version, const wchar_t* data_path,
@@ -95,6 +95,7 @@ using PfnCreate = Result(__cdecl*)(ID3D12GraphicsCommandList* list, int feature,
 using PfnEvaluate = Result(__cdecl*)(ID3D12GraphicsCommandList* list, const Handle* handle, Parameter* params, void* callback);
 using PfnRelease = Result(__cdecl*)(Handle* handle);
 using PfnShutdown = Result(__cdecl*)();
-using PfnShutdown1 = Result(__cdecl*)(ID3D12Device* device);
+// The SDK lib passes a pointer that receives the remaining init count.
+using PfnShutdown1 = Result(__cdecl*)(ID3D12Device* device, unsigned int* remaining);
 
 }  // namespace onr_asi::ngx

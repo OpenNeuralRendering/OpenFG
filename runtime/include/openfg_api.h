@@ -32,6 +32,8 @@ extern "C" {
 
 #if defined(OPENFG_STATIC)   /* the runtime built into another module (OpenFG.asi) */
 #define OFG_API
+#elif !defined(_WIN32)       /* a shared library outside Windows */
+#define OFG_API __attribute__((visibility("default")))
 #elif defined(OPENFG_BUILD)
 #define OFG_API __declspec(dllexport)
 #else
@@ -39,7 +41,7 @@ extern "C" {
 #endif
 
 #define OFG_ABI_VERSION 2u
-#define OFG_RUNTIME_VERSION "0.1.0"
+#define OFG_RUNTIME_VERSION "0.1.1"
 #define OFG_SLOTS 4u
 #define OFG_MAX_GENERATED 5u   /* up to 6X */
 
@@ -68,6 +70,11 @@ typedef struct OfgVkDevice {
     void* physical_device;       /* VkPhysicalDevice */
     void* device;                /* VkDevice */
     void* get_device_proc_addr;  /* PFN_vkGetDeviceProcAddr for the device's functions; null: the Vulkan loader's */
+    /* optional (in `size`, added 2026-12): a Vulkan layer's chain. The instance-level functions (physical device
+       properties, features, extensions, vkGetDeviceProcAddr) come from get_instance_proc_addr(instance, ...) instead of
+       the loader's exports, which do not take the physical device a layer sees. Null: the loader's. */
+    void* get_instance_proc_addr;   /* PFN_vkGetInstanceProcAddr */
+    void* instance;                 /* VkInstance */
 } OfgVkDevice;
 
 /* Vulkan host: OfgTexture.resource (2D, mip 0 of layer 0) */
@@ -187,6 +194,10 @@ OFG_API const char* OfgGetLastError(OfgContext* ctx);
  * device or instance (why: OfgGetLastError(null)), *out untouched. create_info / out: VkDeviceCreateInfo. */
 OFG_API OfgResult OfgPrepareVkDevice(void* physical_device, uint32_t instance_api_version, const void* create_info, void* out,
                                      void** setup);
+/* OfgPrepareVkDevice for a Vulkan layer: the physical device and the instance functions from vk (physical_device,
+ * get_instance_proc_addr and instance; device not read). Missing in runtimes before 2026-12 (look it up by name). */
+OFG_API OfgResult OfgPrepareVkDeviceChain(const OfgVkDevice* vk, uint32_t instance_api_version, const void* create_info, void* out,
+                                          void** setup);
 /* after the game's vkCreateDevice with the prepared info (device: the VkDevice, null when the create failed) */
 OFG_API OfgResult OfgFinishVkDevice(void* setup, void* device);
 OFG_API OfgResult OfgCreateVk(const OfgCreateInfo* info, const OfgVkDevice* vk, OfgContext** out);

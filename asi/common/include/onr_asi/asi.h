@@ -62,8 +62,9 @@ void initialize(const Mod& mod, void* caller);
 void plugin_init(const void* api);
 const Host& host();
 const Mod& mod();
+std::wstring widen(const char* utf8);
 
-// ---- ini: <name>.ini beside the host ----------------------------------------------------------------------------
+// ---- ini: <name>.ini beside the host (ANSI, UTF-8 without BOM or UTF-16); values as UTF-8 ----------------------------
 std::wstring ini_path();
 std::string ini_string(const char* section, const char* key, const char* fallback);
 bool ini_bool(const char* section, const char* key, bool fallback);   // true/false/1/0/on/off/yes/no, else fallback

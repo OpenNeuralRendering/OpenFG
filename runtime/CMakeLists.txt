@@ -27,6 +27,17 @@ foreach(src ${SHADERS})
 endforeach()
 add_custom_target(rt_shaders ALL DEPENDS ${SPVS})
 
+# Outside Windows only the Vulkan host is built (a Vulkan layer in a Linux game process, NRLive's Linux layer):
+# runtime.cpp + vkhost.cpp + weights.cpp, the kernels as above; no D3D12, no DXIL, no OpenFG.asi
+if(NOT WIN32)
+    add_library(OpenFgRuntime SHARED src/runtime.cpp src/vkhost.cpp src/weights.cpp)
+    target_include_directories(OpenFgRuntime PUBLIC include PRIVATE src)
+    target_link_libraries(OpenFgRuntime PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
+    set_target_properties(OpenFgRuntime PROPERTIES CXX_VISIBILITY_PRESET hidden LIBRARY_OUTPUT_DIRECTORY ${STAGE})
+    add_dependencies(OpenFgRuntime rt_shaders)
+    return()
+endif()
+
 # the DXIL half of every ELF pipeline (src/d3d12.cpp), built into the DLL
 find_program(DXC dxc HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
 set(NOP_INC ${CMAKE_BINARY_DIR}/gen/nop_cs.inc)
@@ -39,7 +50,7 @@ add_custom_target(rt_nop DEPENDS ${NOP_INC})
 
 add_library(OpenFgRuntime SHARED src/runtime.cpp src/d3d12.cpp src/vkc.cpp src/vkhost.cpp src/weights.cpp)
 target_include_directories(OpenFgRuntime PUBLIC include PRIVATE src ${CMAKE_BINARY_DIR}/gen)
-target_link_libraries(OpenFgRuntime PRIVATE Vulkan::Vulkan d3d12 dxgi shell32 ole32)
+target_link_libraries(OpenFgRuntime PRIVATE Vulkan::Vulkan d3d12 dxgi gdi32 shell32 ole32)
 set_target_properties(OpenFgRuntime PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${STAGE} RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE})
 add_dependencies(OpenFgRuntime rt_shaders rt_nop)
 
@@ -73,7 +84,7 @@ if(OPENFG_ASI)
     add_library(OpenFG_asi SHARED src/runtime.cpp src/d3d12.cpp src/vkc.cpp src/vkhost.cpp src/weights.cpp ${ASI_DIR}/openfg/openfg_asi.cpp)
     target_include_directories(OpenFG_asi PRIVATE include src ${CMAKE_BINARY_DIR}/gen)
     target_compile_definitions(OpenFG_asi PRIVATE OPENFG_STATIC _CRT_SECURE_NO_WARNINGS)
-    target_link_libraries(OpenFG_asi PRIVATE onr_asi Vulkan::Vulkan d3d12 dxgi shell32 ole32 delayimp)
+    target_link_libraries(OpenFG_asi PRIVATE onr_asi Vulkan::Vulkan d3d12 dxgi gdi32 shell32 ole32 delayimp)
     # loaded inside OptiScaler's DllMain: the graphics DLLs come in at the first use, not with the plugin
     target_link_options(OpenFG_asi PRIVATE /DELAYLOAD:vulkan-1.dll /DELAYLOAD:d3d12.dll /DELAYLOAD:dxgi.dll)
     set_target_properties(OpenFG_asi PROPERTIES OUTPUT_NAME OpenFG SUFFIX ".asi"

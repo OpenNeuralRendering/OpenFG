@@ -1,5 +1,5 @@
 out/
-third_party/
+/third_party/
 *.bin
 *.raw
 *.npy

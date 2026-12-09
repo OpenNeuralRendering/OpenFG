@@ -119,8 +119,9 @@ ImGuiKey key_of(unsigned vk) {
 
 // The Windows display language as one of our file names ("pt-BR", "zh-CN"), when lang\ has it.
 std::string windows_language(const std::string& folder) {
-    wchar_t n[LOCALE_NAME_MAX_LENGTH] = {};
-    if (!GetUserDefaultLocaleName(n, LOCALE_NAME_MAX_LENGTH)) return {};
+    wchar_t n[256] = {};   // the display languages, first one first (the locale name would be the region's format)
+    ULONG count = 0, size = 256;
+    if (!GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, n, &size) || !count) return {};
     const std::string full = lang::utf8(n), base = full.substr(0, full.find('-'));
     for (const auto& [stem, shown] : lang::list(folder))
         if (!stem.empty() && (_stricmp(stem.c_str(), full.c_str()) == 0 || _strnicmp(stem.c_str(), (base + "-").c_str(), base.size() + 1) == 0 ||
@@ -372,7 +373,8 @@ struct Menu {
             io.AddKeyEvent(ImGuiMod_Ctrl, down(VK_CONTROL) != 0);
             io.AddKeyEvent(ImGuiMod_Shift, down(VK_SHIFT) != 0);
             io.AddKeyEvent(ImGuiMod_Alt, down(VK_MENU) != 0);
-            for (uint32_t ch = chars_seen; ch != s.chars_written; ++ch) io.AddInputCharacter(s.chars[ch % 64]);
+            const uint32_t n = std::min(s.chars_written - chars_seen, 64u);
+            for (uint32_t ch = s.chars_written - n; ch != s.chars_written; ++ch) io.AddInputCharacter(s.chars[ch % 64]);
         }
         wheel_seen = s.wheel, chars_seen = s.chars_written;
         std::memcpy(keys_before, s.keys, sizeof keys_before);
@@ -608,7 +610,9 @@ Encoding encoding_of(IDXGISwapChain* sc, DXGI_FORMAT format) {
         std::lock_guard<std::mutex> lock(g_spaces_mutex);
         const auto it = g_spaces.find(sc);
         if (it != g_spaces.end()) space = DXGI_COLOR_SPACE_TYPE(it->second), known = true;
-        else if (g_last_space >= 0) space = DXGI_COLOR_SPACE_TYPE(g_last_space), known = true;
+        // another swapchain's space only for an HDR-capable format (an 8-bit one after HDR was turned off is SDR)
+        else if (g_last_space >= 0 && (format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT))
+            space = DXGI_COLOR_SPACE_TYPE(g_last_space), known = true;
     }
     if (!known) {
         if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -683,6 +687,15 @@ struct D3D12Overlay {
     D3D12Overlay(ID3D12Device* d, ID3D12CommandQueue* q) : device(d), queue(q) {
         device->AddRef();
         queue->AddRef();
+        try {
+            create();
+        } catch (...) {
+            free_objects();
+            throw;
+        }
+    }
+
+    void create() {
         for (auto& a : allocators) check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)), "a command allocator");
         check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0], nullptr, IID_PPV_ARGS(&list)), "the command list");
         list->Close();
@@ -741,9 +754,18 @@ struct D3D12Overlay {
     ~D3D12Overlay() {
         if (!wait_all()) {
             log("sidebar: its last list did not finish in 2 s; its objects are kept, not freed");
+            if (backend) {   // ImGui's backend let go without freeing its objects either, so a later Init starts clean
+                ImGuiIO& io = ImGui::GetIO();
+                io.BackendRendererUserData = nullptr, io.BackendRendererName = nullptr;
+                io.BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+            }
             return;
         }
         if (backend) ImGui_ImplDX12_Shutdown();
+        free_objects();
+    }
+
+    void free_objects() {
         for (auto& p : pipelines) p.second->Release();
         release(vs_code), release(ps_code), release(root), release(menu), release(srvs), release(rtvs);
         if (event) CloseHandle(event);
@@ -959,6 +981,8 @@ void sidebar_present(IDXGISwapChain* sc, ID3D12CommandQueue* q) {
     g_hidden_since = 0;
     try {
         if (g_overlay && g_overlay->queue != q) drop_overlay();
+        static ID3D12CommandQueue* failed_on = nullptr;   // no new try every frame on a queue it already failed on
+        if (!g_overlay && q == failed_on) return;
         if (!g_overlay) {
             ID3D12Device* d = nullptr;
             if (FAILED(q->GetDevice(IID_PPV_ARGS(&d))) || !d) throw std::runtime_error("the swapchain's queue gives no device");
@@ -966,7 +990,12 @@ void sidebar_present(IDXGISwapChain* sc, ID3D12CommandQueue* q) {
                 ID3D12Device* d;
                 ~Rel() { d->Release(); }
             } rel{d};
-            g_overlay = new D3D12Overlay(d, q);
+            try {
+                g_overlay = new D3D12Overlay(d, q);
+            } catch (...) {
+                failed_on = q;
+                throw;
+            }
         }
         DXGI_SWAP_CHAIN_DESC desc{};
         check(sc->GetDesc(&desc), "GetDesc");

@@ -44,9 +44,9 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         ici.pApplicationInfo = &app;
         check(vkCreateInstance(&ici, nullptr, &p_->inst), "vkCreateInstance");
         uint32_t n = 0;
-        vkEnumeratePhysicalDevices(p_->inst, &n, nullptr);
+        check(vkEnumeratePhysicalDevices(p_->inst, &n, nullptr), "vkEnumeratePhysicalDevices");
         std::vector<VkPhysicalDevice> devs(n);
-        vkEnumeratePhysicalDevices(p_->inst, &n, devs.data());
+        if (n) check(vkEnumeratePhysicalDevices(p_->inst, &n, devs.data()), "vkEnumeratePhysicalDevices");
         for (auto d : devs) {
             VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
             VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &id};

@@ -81,9 +81,10 @@ ngx::Result seen(int version, const ngx::FeatureCommonInfo* info) {
 
 #define API extern "C" __declspec(dllexport)
 
-// The four D3D12 Init exports in OptiScaler's argument order (Init_ProjectID has the version before the info).
-API ngx::Result NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device*, const ngx::FeatureCommonInfo* info, int ver) {
-    return seen(ver, info);
+// The four D3D12 Init exports in OptiScaler's argument order (Init has no info, Init_ProjectID has the version before
+// the info).
+API ngx::Result NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device*, int ver) {
+    return seen(ver, nullptr);
 }
 API ngx::Result NVSDK_NGX_D3D12_Init_Ext(unsigned long long, const wchar_t*, ID3D12Device*, int ver, const ngx::FeatureCommonInfo* info) {
     return seen(ver, info);
@@ -124,8 +125,9 @@ API ngx::Result NVSDK_NGX_D3D12_ReleaseFeature(ngx::Handle* h) {
     delete h;
     return ngx::kSuccess;
 }
-API ngx::Result NVSDK_NGX_D3D12_Shutdown1(ID3D12Device*) {
+API ngx::Result NVSDK_NGX_D3D12_Shutdown1(ID3D12Device*, unsigned int* remaining) {
     ++g_c.shutdown;
+    if (remaining) *remaining = 1;
     return ngx::kSuccess;
 }
 

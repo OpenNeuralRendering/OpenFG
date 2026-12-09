@@ -24,6 +24,8 @@ struct IUnknown;
 
 namespace ofg {
 
+struct VkInst;   // vkinst.hpp
+
 struct Buffer {
     void* res = nullptr;   // ID3D12Resource* / VkBuffer
     uint64_t addr = 0;
@@ -44,6 +46,14 @@ struct Img {
     uint32_t format = 0;
     uint32_t bpp = 4;
 };
+
+// The adapter as the kernel driver reports it (D3DKMT, by LUID), not what a DXGI / Vulkan vendor spoof shows
+struct RealAdapterInfo {
+    bool ok = false;
+    uint32_t vendor_id = 0, device_id = 0, rev_id = 0;
+    std::string name;
+};
+RealAdapterInfo query_real_adapter_info(const uint8_t luid[8]);
 
 // A Vulkan device on the same adapter that only compiles: SPIR-V -> the driver's pipeline ELF.
 class VkCompiler {
@@ -77,6 +87,7 @@ public:
     uint32_t cache_hits() const { return hits_; }
     uint32_t cache_misses() const { return misses_; }
     uint32_t mach() const { return mach_; }   // EF_AMDGPU_MACH of the first driver ELF (0x4e gfx1201), 0 before
+    bool mach_named() const { return mach_named_; }   // no ELF: the Vulkan device's name or PCI id told it (VkHostGpu)
 
     // recording into cl (ID3D12GraphicsCommandList* / VkCommandBuffer) until unbind() (ring slot for timestamps)
     virtual void bind(void* cl, uint32_t slot) = 0;
@@ -107,6 +118,7 @@ protected:
     uint64_t ts_freq_ = 1;
     uint32_t slot_ = 0, nquery_ = 0;
     uint32_t hits_ = 0, misses_ = 0, mach_ = 0;
+    bool mach_named_ = false;
     bool prof_ = getenv("OFG_PROF") != nullptr;
     std::vector<std::string> lab_[kSlots];
 };
@@ -114,9 +126,10 @@ protected:
 class D3dGpu : public Gpu {
 public:
     ~D3dGpu() override;
-    bool init(ID3D12Device* dev, VkCompiler* compiler, const std::wstring& cache_dir, std::string& err);
+    bool init(ID3D12Device* dev, const RealAdapterInfo& adapter, const std::wstring& cache_dir, std::string& err);
     ID3D12Device* d3d() const { return dev_; }
     bool rs_on_pso() const { return desc_ == 1; }   // the PSOs carry our root signature (D3dGpu::load)
+    VkCompiler* compiler_made() const { return compiler_.get(); }   // null while every ELF came from the cache
 
     void bind(void* cl, uint32_t slot) override;
     void unbind() override;
@@ -143,13 +156,15 @@ private:
     std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);
     Kernel load_elf(const std::string& spv_path, uint32_t subgroup, bool desc);
     bool desc_works(const std::string& fill32_spv);
+    VkCompiler* compiler();
     void wait_own();
     void bury(IUnknown* u);
 
     ID3D12Device* dev_ = nullptr;
     void* ext_ = nullptr;   // IAmdExtD3DDevice5
     int desc_ = -1;         // ELF + D3D12 desc works: -1 not tried yet
-    VkCompiler* compiler_ = nullptr;
+    uint8_t luid_[8] = {};
+    std::unique_ptr<VkCompiler> compiler_;   // made at the first ELF the cache does not have
     std::wstring cache_;
     ID3D12RootSignature* rs_ = nullptr;
     ID3D12CommandQueue* q_ = nullptr;
@@ -174,8 +189,18 @@ class VkHostGpu : public Gpu {
 public:
     VkHostGpu();
     ~VkHostGpu() override;
-    // phys / dev: VkPhysicalDevice / VkDevice; gdpa: PFN_vkGetDeviceProcAddr (null: the loader's)
-    bool init(void* phys, void* dev, void* gdpa, std::string& err);
+    // vi: the instance-level functions; phys / dev: VkPhysicalDevice / VkDevice; gdpa: PFN_vkGetDeviceProcAddr (null: vi's)
+    bool init(const VkInst& vi, void* phys, void* dev, void* gdpa, std::string& err);
+    // Proton: the D3D12 device is vkd3d-proton's. init_vkd3d takes its VkDevice; bind() then takes the game's
+    // ID3D12GraphicsCommandList and records into it through vkd3d-proton's interop, d3d12_image() gives a D3D12 texture
+    // as vkd3d-proton's image (VkImage, the layout of `state`, its VkFormat). note: features vkd3d-proton did not enable
+    static bool is_vkd3d(ID3D12Device* d3d);
+    bool init_vkd3d(ID3D12Device* d3d, std::string& err, std::string& note);
+    Img d3d12_image(void* resource, uint32_t state) const;
+    std::string name;   // vkd3d-proton's Vulkan device (init_vkd3d)
+    // vkd3d-proton: out of the interop and back while bound, so the host can record D3D12 commands in between
+    void pause();
+    void resume();
 
     void bind(void* cl, uint32_t slot) override;
     void unbind() override;
@@ -201,7 +226,7 @@ private:
 };
 
 // at the game's vkCreateDevice (vkhost.cpp): what the kernels need added to its VkDeviceCreateInfo
-int vk_prepare_device(void* phys, const void* in, void* out, void** token, std::string& why);
+int vk_prepare_device(const VkInst& vi, void* phys, const void* in, void* out, void** token, std::string& why);
 int vk_finish_device(void* token, void* device, std::string* added);
 
 }  // namespace ofg

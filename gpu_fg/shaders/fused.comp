@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // BlendCandidatesFused (ref/kernels/blend.py blend_candidates_fused), presets A/B: ui = 0, bilinear (samp 0),
 // sampler sample_fast (fg_common.glsl, same bits as sample_tex); pyramid mode k = 4 (4x4 cells, Morton order x, y, x, y
-// of tree_reduce) or 2 (2x2 cells, x, y).
+// of tree_reduce), 2 (2x2 cells, x, y) or 1 (H <= 480).
 // Out: out_a / out_b (H, W, 4) f16 'rz' (0x36 / 0x37, the f16 surfaces the DLL writes; the reference keeps them as
 // q16 f32, same values), out_mask (H, W) qun8 (0x35); pyr_a / pyr_b f16x4
 // RNE and pyr_mask f16 (0 / 1) at (H2 / k, W2 / k): the DL2Net inputs e1 / e2 / e0. Grid (W2, H2), multiples of 16 k.
@@ -94,6 +94,15 @@ void main() {
         U2Buf(p.oa).v[y * p.W + x] = uvec2(f16_rz_bits(ca.x) | (f16_rz_bits(ca.y) << 16), f16_rz_bits(ca.z) | (f16_rz_bits(ca.w) << 16));
         U2Buf(p.ob).v[y * p.W + x] = uvec2(f16_rz_bits(cb.x) | (f16_rz_bits(cb.y) << 16), f16_rz_bits(cb.z) | (f16_rz_bits(cb.w) << 16));
         FBuf(p.om).v[y * p.W + x] = hole ? 1.0 : 0.0;
+    }
+    if (p.k == 1) {   // 1x1 cells (H <= 480): the pixels themselves
+        uint o = uint(y * p.W2 + x);
+        HBuf(p.pm).v[o] = uint16_t(hole ? 0x3c00u : 0u);
+        for (int c = 0; c < 4; ++c) {
+            HBuf(p.pa).v[4u * o + uint(c)] = uint16_t(f16_rn_bits(ca[c]));
+            HBuf(p.pb).v[4u * o + uint(c)] = uint16_t(f16_rn_bits(cb[c]));
+        }
+        return;
     }
     sa[ly][lx] = ca, sb[ly][lx] = cb, sm[ly][lx] = hole;
     barrier();
