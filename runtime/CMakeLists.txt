@@ -73,12 +73,41 @@ if(MSVC)
     target_compile_options(OpenFgRuntime PRIVATE /W4 /permissive- /wd4324)
 endif()
 
-# OpenFG.asi: the same runtime built into an OptiScaler plugin (asi/openfg: the game's DLSS-G under an official
-# OptiScaler, docs/ASI.md), with the shared shell asi/common; and its tests (asi/test: a stand-in OptiScaler, official
-# or our build, and a host that drives the NGX exports as a DLSS-G game). The DLL above is untouched by it.
-option(OPENFG_ASI "build OpenFG.asi" ON)
+# openfg-amd.asi: TheAutomatic's OptiScaler plugin API v3 provider (../asi, built there by asi/build/build_asi.sh with
+# MinGW) with the runtime linked in: stage/OptiScaler/plugins/openfg-amd.asi, the kernels and menu texts in
+# stage/openfg-amd (shaders, lang), the folder the runtime looks for beside the plugin.
+option(OPENFG_ASI "build openfg-amd.asi" ON)
 if(OPENFG_ASI)
-    set(ASI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../asi)
+    set(VASI ${CMAKE_CURRENT_SOURCE_DIR}/../asi)
+    add_library(OpenFG_amd_asi SHARED src/runtime.cpp src/d3d12.cpp src/vkc.cpp src/vkhost.cpp src/weights.cpp
+        ${VASI}/src/openfg_asi.cpp ${VASI}/src/ofg_opti_plugin.cpp ${VASI}/src/version.rc)
+    target_include_directories(OpenFG_amd_asi PRIVATE include src ${VASI}/src ${CMAKE_BINARY_DIR}/gen)
+    target_compile_definitions(OpenFG_amd_asi PRIVATE OPENFG_STATIC OPENFG_NO_DLLMAIN _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(OpenFG_amd_asi PRIVATE Vulkan::Vulkan d3d12 dxgi gdi32 shell32 ole32 version delayimp)
+    target_link_options(OpenFG_amd_asi PRIVATE /DELAYLOAD:vulkan-1.dll /DELAYLOAD:d3d12.dll /DELAYLOAD:dxgi.dll
+        /EXPORT:InitializeASI /EXPORT:OptiPluginInit)
+    set_target_properties(OpenFG_amd_asi PROPERTIES OUTPUT_NAME openfg-amd SUFFIX ".asi"
+        RUNTIME_OUTPUT_DIRECTORY ${STAGE}/OptiScaler/plugins RUNTIME_OUTPUT_DIRECTORY_RELEASE ${STAGE}/OptiScaler/plugins
+        ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib-amd-asi)
+    add_dependencies(OpenFG_amd_asi rt_shaders rt_nop)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_custom_command(TARGET OpenFG_amd_asi POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${STAGE}/openfg-amd/lang/fonts
+        COMMAND ${Python3_EXECUTABLE} -I ${VASI}/build/make_lang.py ${STAGE}/openfg-amd/lang/English.txt ${VASI}/src/ofg_opti_plugin.cpp
+        COMMAND ${CMAKE_COMMAND} -E copy ${VASI}/lang/zh-CN.txt ${VASI}/lang/ja.txt ${VASI}/lang/ko.txt ${VASI}/lang/pt-BR.txt
+                ${STAGE}/openfg-amd/lang
+        COMMAND ${CMAKE_COMMAND} -E copy ${VASI}/lang/fonts/README.txt ${VASI}/lang/fonts/Noto-CJK-LICENSE.txt
+                ${STAGE}/openfg-amd/lang/fonts
+        VERBATIM)
+endif()
+
+# OpenFG.asi (legacy hooks mode for OptiScaler 0.9.x): the same runtime built into an OptiScaler plugin
+# (asi-legacy/openfg: the game's DLSS-G under an official OptiScaler, docs/ASI.md), with the shared shell
+# asi-legacy/common; and its tests (asi-legacy/test: a stand-in OptiScaler, official or our build, and a host that drives
+# the NGX exports as a DLSS-G game). The DLL above is untouched by it.
+option(OPENFG_ASI_LEGACY "build the legacy OpenFG.asi" ON)
+if(OPENFG_ASI_LEGACY)
+    set(ASI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../asi-legacy)
     set(ONR_ASI_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory(${ASI_DIR}/common ${CMAKE_BINARY_DIR}/onr_asi)
     add_library(OpenFG_asi SHARED src/runtime.cpp src/d3d12.cpp src/vkc.cpp src/vkhost.cpp src/weights.cpp ${ASI_DIR}/openfg/openfg_asi.cpp)

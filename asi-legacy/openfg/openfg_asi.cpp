@@ -44,7 +44,7 @@ using onr_asi::log;
 
 namespace {
 
-constexpr const char* kVersion = "0.3.2";
+constexpr const char* kVersion = "0.3.3";
 constexpr unsigned kHandleBase = 0x4F464700;   // "OFG": away from OptiScaler's ids, OpenRR's 0x4F525200, OpenSR's 0x4F535200
 
 // As Streamline's DLSS-G hands its resources to the NGX feature

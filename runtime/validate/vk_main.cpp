@@ -5,6 +5,8 @@
 // by file. Same arguments and OFG_VAL_* variables as validate/main.cpp (no --init, no --dump), and:
 //   OFG_VAL_VK_DEPTH=d32 | d32s8   depth in a depth image (VK_FORMAT_D32_SFLOAT / _S8_UINT) instead of R32_SFLOAT
 //   OFG_VAL_VK_LAYOUT=general      inputs in GENERAL instead of SHADER_READ_ONLY (depth: DEPTH_STENCIL_READ_ONLY)
+//   OFG_VAL_FMT=bgr10a2            backbuffer, HUD-less and outputs in VK_FORMAT_A2R10G10B10 (HDR10 swapchains): the
+//                                  kit's words with R and B swapped in and back out, so the files match OFG_VAL_FMT=rgb10a2
 //   OFG_VAL_VK_SPLIT=1             the game's features in the extension structures instead of VkPhysicalDeviceVulkan1xFeatures
 #include <vulkan/vulkan.h>
 
@@ -196,8 +198,9 @@ struct Host {
         r.imageExtent = {im.w, im.h, 1};
         return r;
     }
-    // tight rows -> image, left in `layout`
-    void upload(Image& im, const std::vector<char>& data, VkImageLayout layout) {
+    // tight rows -> image, left in `layout` (bpp: bytes a texel of the copy; a shorter file would be read past its end)
+    void upload(Image& im, const std::vector<char>& data, uint32_t bpp, VkImageLayout layout) {
+        if (data.size() < size_t(im.w) * im.h * bpp) throw std::runtime_error("raw file smaller than its image (OFG_VAL_SRC is not supported here)");
         Staging s = staging(data.size());
         memcpy(s.p, data.data(), data.size());
         begin();
@@ -263,7 +266,18 @@ int main(int argc, char** argv) {
         if (const char* f = getenv("OFG_VAL_FMT")) {
             if (!strcmp(f, "rgba16f")) cf = VK_FORMAT_R16G16B16A16_SFLOAT, cb = 8;
             else if (!strcmp(f, "rgb10a2")) cf = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            else if (!strcmp(f, "bgr10a2")) cf = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
         }
+        auto rb = [&](std::vector<char> v) {   // A2R10G10B10 <-> A2B10G10R10
+            if (cf == VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+                for (size_t i = 0; i + 4 <= v.size(); i += 4) {
+                    uint32_t w;
+                    memcpy(&w, &v[i], 4);
+                    w = (w & 0xC00FFC00u) | ((w & 1023u) << 20) | ((w >> 20) & 1023u);
+                    memcpy(&v[i], &w, 4);
+                }
+            return v;
+        };
         VkFormat df = VK_FORMAT_R32_SFLOAT;
         if (const char* d = getenv("OFG_VAL_VK_DEPTH")) df = !strcmp(d, "d32s8") ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
         const bool general = getenv("OFG_VAL_VK_LAYOUT") && !strcmp(getenv("OFG_VAL_VK_LAYOUT"), "general");
@@ -280,6 +294,11 @@ int main(int argc, char** argv) {
         }
         OfgCreateInfo ci{sizeof ci, nullptr, W, H, uint32_t(cf), dll.c_str(), sd.c_str(), cd.c_str(), logfn,
                          getenv("OFG_VAL_PRESET") && *getenv("OFG_VAL_PRESET") == 'A' ? uint32_t(OFG_PRESET_A) : uint32_t(OFG_PRESET_C)};
+        if (!getenv("OFG_VAL_NOPRE")) {   // the inputs as frame() gives them (OfgCreateInfo.inputs), as validate/main.cpp
+            ci.inputs[0] = {uint32_t(df), RW, RH}, ci.inputs[1] = {VK_FORMAT_R16G16_SFLOAT, RW, RH};
+            if (!getenv("OFG_VAL_NOHL")) ci.inputs[2] = {uint32_t(cf), W, H};
+            if (!getenv("OFG_VAL_NOHL") && !getenv("OFG_VAL_NOUI")) ci.inputs[3] = {VK_FORMAT_R8G8B8A8_UNORM, W, H};
+        }
         OfgVkDevice vd{sizeof vd, h.phys, h.dev, nullptr};
         OfgContext* ctx = nullptr;
         auto t0 = std::chrono::steady_clock::now();
@@ -290,11 +309,11 @@ int main(int argc, char** argv) {
             char n[32];
             snprintf(n, sizeof n, "%04d.raw", f);
             if (load) {
-                h.upload(bb, rd(scene + "/backbuffer/" + n), RT);
-                h.upload(hl, rd(scene + "/hudless/" + n), RT);
-                h.upload(ui, rd(scene + "/ui/" + n), RT);
-                h.upload(dp, rd(scene + "/depth/" + n), DT);
-                h.upload(mv, rd(scene + "/motion_vectors/" + n), RT);
+                h.upload(bb, rb(rd(scene + "/backbuffer/" + n)), cb, RT);
+                h.upload(hl, rb(rd(scene + "/hudless/" + n)), cb, RT);
+                h.upload(ui, rd(scene + "/ui/" + n), 4, RT);
+                h.upload(dp, rd(scene + "/depth/" + n), 4, DT);
+                h.upload(mv, rd(scene + "/motion_vectors/" + n), 4, RT);
             }
             snprintf(n, sizeof n, "/M%04d.bin", f);
             std::vector<char> m = rd(mdir + n);
@@ -342,7 +361,7 @@ int main(int argc, char** argv) {
             uint32_t interp = frame(f, true);
             if (save.count(f))
                 for (int k = 0; k < N; ++k) {
-                    auto px = h.download(outs[k], cb);
+                    auto px = rb(h.download(outs[k], cb));
                     char n[64];
                     snprintf(n, sizeof n, "/f%04d_g%d.rgba8", f, k + 1);
                     std::ofstream(odir + n, std::ios::binary).write(px.data(), std::streamsize(px.size()));

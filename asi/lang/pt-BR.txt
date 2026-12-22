@@ -1,0 +1,161 @@
+# OpenFG: the menu's texts in Português (Brasil). Copy it into openfg-amd\lang in the game's folder and set
+# [Plugin.openfg-amd] Language=pt-BR in OptiScaler.ini (or pick it in the menu).
+
+msgid "@language"
+msgstr "Português (Brasil)"
+
+msgid "Status"
+msgstr "Status"
+
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "OptiScaler Plugin API v3 (RegisterProvider) indisponível. Atualize para o OptiScaler v0.10 nightly."
+
+msgid "OpenFG provider registration was disabled at startup ([Plugin.openfg-amd] Enabled = false). Enable it below and restart the game."
+msgstr "O registro do provedor OpenFG foi desativado na inicialização ([Plugin.openfg-amd] Enabled = false). Ative abaixo e reinicie o jogo."
+
+msgid "OpenFG could not register as an OptiScaler DLSS-G provider. Check openfg-amd.log."
+msgstr "O OpenFG não pôde ser registrado como provedor DLSS-G do OptiScaler. Verifique openfg-amd.log."
+
+msgid "Idle: waiting for the game to create a DLSS Frame Generation feature."
+msgstr "Aguardando: esperando o jogo criar o recurso DLSS Frame Generation."
+
+msgid "Note: %s"
+msgstr "Nota: %s"
+
+msgid "Building pipelines (%ux%u, Preset %s)..."
+msgstr "Compilando pipelines (%ux%u, Preset %s)..."
+
+msgid "Active: %uX  |  %ux%u%s  |  Preset %s"
+msgstr "Ativo: %uX  |  %ux%u%s  |  Preset %s"
+
+msgid "GPU: %s"
+msgstr "GPU: %s"
+
+msgid "GPU time: real %.2f ms / generated %.2f ms  |  Evals: %llu"
+msgstr "Tempo de GPU: real %.2f ms / gerado %.2f ms  |  Quadros: %llu"
+
+msgid "Failed: %s"
+msgstr "Falhou: %s"
+
+msgid "Weights: %s"
+msgstr "Pesos: %s"
+
+msgid "Frame Generation Settings"
+msgstr "Configurações de Geração de Quadros"
+
+msgid "Enable OpenFG (Frame Generation)"
+msgstr "Ativar OpenFG (Geração de Quadros)"
+
+msgid "Registers OpenFG as an OptiScaler Frame Generation provider (restart required when toggling). Select FGNvngxReplacement=OpenFG in [FrameGen]."
+msgstr "Registra o OpenFG como provedor de Geração de Quadros do OptiScaler (requer reiniciar ao alternar). Selecione FGNvngxReplacement=OpenFG em [FrameGen]."
+
+msgid "C (FG Lite, fastest)"
+msgstr "C (FG Lite, mais rápido)"
+
+msgid "A (Quality, ~4x GPU cost)"
+msgstr "A (Qualidade, ~4x custo de GPU)"
+
+msgid "Preset"
+msgstr "Preset"
+
+msgid "Selects the frame generation network preset. Preset C (FG Lite) is recommended for most games; Preset A uses ~4x GPU time for higher quality."
+msgstr "Seleciona o preset da rede de geração de quadros. Preset C (FG Lite) é recomendado para a maioria dos jogos; Preset A usa ~4x mais GPU para maior qualidade."
+
+msgid "Up to 2X (1 generated)"
+msgstr "Até 2X (1 quadro gerado)"
+
+msgid "Up to 3X (2 generated)"
+msgstr "Até 3X (2 quadros gerados)"
+
+msgid "Max Frame Generation"
+msgstr "Limite de Geração de Quadros"
+
+msgid "Caps reported DLSS-G multi-frame generation up to 3X (2 generated frames). Re-toggle Frame Generation in-game after changing."
+msgstr "Limita a geração multiquadro DLSS-G informada ao jogo em até 3X (2 quadros gerados). Reative a Geração de Quadros no jogo após alterar."
+
+msgid "Sharp Warp (experimental)"
+msgstr "Sharp Warp (experimental)"
+
+msgid "Sharper at high base frame rates; may trail in fast motion at low base FPS."
+msgstr "Mais nítido em taxas de quadros base altas; pode causar rastro em movimentos rápidos com FPS base baixo."
+
+msgid "Reflection Guard"
+msgstr "Proteção de Reflexos"
+
+msgid "Prevents double images on reflections without motion vectors (only active with Sharp Warp)."
+msgstr "Evita imagens duplas em reflexos sem vetores de movimento (ativo apenas com Sharp Warp)."
+
+msgid "Auto"
+msgstr "Automático"
+
+msgid "Off"
+msgstr "Desativado"
+
+msgid "On"
+msgstr "Ativado"
+
+msgid "UI Recompose"
+msgstr "Recomposição de UI"
+
+msgid "Controls HUDLess/UI recomposition to keep HUD elements crisp on generated frames."
+msgstr "Controla a recomposição de HUDLess/UI para manter elementos da interface nítidos nos quadros gerados."
+
+msgid "Estimate Camera Matrices"
+msgstr "Estimar Matrizes de Câmera"
+
+msgid "Estimates camera projection when the game does not supply clip matrices."
+msgstr "Estima a projeção da câmera quando o jogo não fornece matrizes de recorte."
+
+msgid "Cubic Warp"
+msgstr "Cubic Warp (Bicúbico)"
+
+msgid "Uses bicubic resampling during frame warping for slightly sharper detail."
+msgstr "Usa reamostragem bicúbica na distorção de quadros para detalhes levemente mais nítidos."
+
+msgid "HDR PQ Working Space"
+msgstr "Espaço de Trabalho HDR PQ"
+
+msgid "Uses PQ perceptual working space on HDR10 (RGB10A2) swapchains."
+msgstr "Usa espaço perceptual PQ em swapchains HDR10 (RGB10A2)."
+
+msgid "HDR Paper White (nits)"
+msgstr "Branco de Referência HDR (nits)"
+
+msgid "Reference SDR white level in nits for HDR tone-space conversion (default: 200 nits)."
+msgstr "Nível de branco SDR de referência em nits para conversão de espaço tonal HDR (padrão: 200 nits)."
+
+msgid "Wait for Pipeline Build"
+msgstr "Aguardar Compilação de Pipelines"
+
+msgid "Builds pipelines synchronously on the first frame instead of asynchronously in the background (avoids initial passthrough frames; may pause briefly on cold cache)."
+msgstr "Compila pipelines de forma síncrona no primeiro quadro em vez de em segundo plano (evita quadros passthrough iniciais; pode pausar brevemente com cache vazio)."
+
+msgid "Save Settings"
+msgstr "Salvar Configurações"
+
+msgid "Settings saved"
+msgstr "Configurações salvas"
+
+msgid "Language"
+msgstr "Idioma"
+
+msgid "Auto (Windows language)"
+msgstr "Automático (idioma do Windows)"
+
+msgid "openfg-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "openfg-amd\\lang\\<name>.txt; o arquivo é recarregado quando alterado."
+
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "OptiScaler.ini atualizado ([Menu] TTFFontPath). Reinicie o jogo para exibir texto não latino."
+
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "A fonte interna do OptiScaler contém apenas caracteres latinos. Configure [Menu] TTFFontPath no OptiScaler.ini e reinicie para exibir este idioma."
+
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "Configurar Fonte CJK no OptiScaler.ini"
+
+msgid "No CJK font file found in openfg-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "Nenhum arquivo de fonte CJK encontrado em openfg-amd\\lang\\fonts ou C:\\Windows\\Fonts."
+
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "Não foi possível gravar o OptiScaler.ini. Verifique as permissões do arquivo."

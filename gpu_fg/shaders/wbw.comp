@@ -4,7 +4,7 @@
 // WarpBlendingWeights (ref/kernels/blend.py warp_blending_weights), bilinear (samp 0). Out 0x1f (q16).
 #include "fg_common.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
-layout(push_constant, scalar) uniform P { uint64_t ta, tb, ma, mb, o; int W, H, W0, H0; } p;
+layout(push_constant, scalar) uniform P { uint64_t ta, tb, ma, mb, o; int W, H, W0, H0; float rW, rH; } p;   // rW, rH: f32(1 / W), f32(1 / H) (0: by division)
 
 int mv_index(float u, int W) {
     precise float q = pfma(u, float(W), -0.5);
@@ -20,7 +20,7 @@ vec2 unpack_mv(uint64_t buf, int ix, int iy, int wm, int hm) {
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= p.W || y >= p.H) return;
-    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    vec2 uv = pixel_uv_r(x, y, p.W, p.H, p.rW, p.rH);
     int fx = mv_index(uv.x, p.W0), fy = mv_index(uv.y, p.H0);
     int ix = mv_index(uv.x, p.W), iy = mv_index(uv.y, p.H);
     vec2 a = unpack_mv(p.ma, ix, iy, p.W, p.H), b = unpack_mv(p.mb, ix, iy, p.W, p.H);

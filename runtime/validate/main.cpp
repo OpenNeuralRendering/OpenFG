@@ -34,6 +34,15 @@ static void check(HRESULT hr, const char* w) {
     }
 }
 
+// CPU time of the runtime's record calls in the current frame (a host's thread, its list open meanwhile)
+static double g_rec_ms = 0;
+template <class F> static OfgResult timed(F&& f) {
+    const auto t = std::chrono::steady_clock::now();
+    const OfgResult r = f();
+    g_rec_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    return r;
+}
+
 struct Host {
     ID3D12Device* dev = nullptr;
     ID3D12CommandQueue* q = nullptr;
@@ -290,6 +299,7 @@ int main(int argc, char** argv) {
             if (!strcmp(f, "rgba16f")) cf = DXGI_FORMAT_R16G16B16A16_FLOAT, cb = 8;
             else if (!strcmp(f, "rgb10a2")) cf = DXGI_FORMAT_R10G10B10A2_UNORM;
             else if (!strcmp(f, "rgb9e5")) cf = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;   // no UAV: the outputs are copy destinations only
+            else if (!strcmp(f, "bgra8")) cf = DXGI_FORMAT_B8G8R8A8_UNORM;   // the raw RGBA files read as BGRA (R and B swapped)
         }
         const auto RT = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         // OFG_VAL_UIFMT=bgra8: the UI texture as B8G8R8A8_TYPELESS (UE4 games through Streamline), raw files in BGRA order
@@ -307,6 +317,11 @@ int main(int argc, char** argv) {
         for (int k = 0; k < N; ++k) outs.push_back(h.tex(W, H, of, ofe ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : OS));
         bool refused = true;
         OfgCreateInfo ci{sizeof ci, h.dev, W, H, uint32_t(cf), dll.c_str(), sd.c_str(), cd.c_str(), logfn, preset()};
+        if (!getenv("OFG_VAL_NOPRE")) {   // the inputs as frame() gives them (OfgCreateInfo.inputs); OFG_VAL_NOPRE: none, as older hosts
+            ci.inputs[0] = {DXGI_FORMAT_R32_FLOAT, RW, RH}, ci.inputs[1] = {DXGI_FORMAT_R16G16_FLOAT, RW, RH};
+            if (!getenv("OFG_VAL_NOHL")) ci.inputs[2] = {uint32_t(cf), W, H};
+            if (!getenv("OFG_VAL_NOHL") && !getenv("OFG_VAL_NOUI")) ci.inputs[3] = {uint32_t(uf), W, H};
+        }
         OfgContext* ctx = nullptr;
         auto t0 = std::chrono::steady_clock::now();
         if (OfgCreate(&ci, &ctx) != OFG_OK) throw std::runtime_error(std::string("OfgCreate: ") + OfgGetLastError(nullptr));
@@ -343,10 +358,11 @@ int main(int argc, char** argv) {
                 unsigned ur = 0;
                 if (load && sscanf(p, "%d,%f,%u", &at, &cb, &ur) == 3 && at == f) OfgSetOptions(ctx, cb, ur);
             }
+            g_rec_ms = 0;
             h.begin();
             // a frame whose inputs are not given (refused, as OpenFG.asi then skips its index 1 too)
             const bool skip = getenv("OFG_VAL_SKIP") && atoi(getenv("OFG_VAL_SKIP")) == f;
-            if (!skip && OfgRecordFrameInputs(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &in) != OFG_OK) throw std::runtime_error(std::string("inputs: ") + OfgGetLastError(ctx));
+            if (!skip && timed([&] { return OfgRecordFrameInputs(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &in); }) != OFG_OK) throw std::runtime_error(std::string("inputs: ") + OfgGetLastError(ctx));
             uint32_t interp = 0;
             if (ofe) {
                 const OfgResult r[3] = {OfgRecordGenerate(ctx, h.cl, 0, &g, &interp),
@@ -367,7 +383,7 @@ int main(int argc, char** argv) {
                     if (skip && k == 1) { h.submit(); continue; }
                     if (k > 1) h.begin();
                     uint32_t it = 0;
-                    if (OfgRecordGenerateIndexed(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &g.backbuffer, &g.outputs[k - 1], uint32_t(k), uint32_t(N), &it) != OFG_OK)
+                    if (timed([&] { return OfgRecordGenerateIndexed(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &g.backbuffer, &g.outputs[k - 1], uint32_t(k), uint32_t(N), &it); }) != OFG_OK)
                         throw std::runtime_error(std::string("generate indexed: ") + OfgGetLastError(ctx));
                     h.submit();
                     interp |= it;
@@ -380,9 +396,9 @@ int main(int argc, char** argv) {
                     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                     static_cast<ID3D12GraphicsCommandList*>(cl)->ResourceBarrier(1, &b);
                 };
-                if (OfgRecordGenerateEach(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &g, &interp, after, nullptr) != OFG_OK)
+                if (timed([&] { return OfgRecordGenerateEach(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &g, &interp, after, nullptr); }) != OFG_OK)
                     throw std::runtime_error(std::string("generate each: ") + OfgGetLastError(ctx));
-            } else if (OfgRecordGenerate(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &g, &interp) != OFG_OK)
+            } else if (timed([&] { return OfgRecordGenerate(ctx, h.cl, uint32_t(f) % OFG_SLOTS, &g, &interp); }) != OFG_OK)
                 throw std::runtime_error(std::string("generate: ") + OfgGetLastError(ctx));
             h.submit();
             return interp;
@@ -414,7 +430,7 @@ int main(int argc, char** argv) {
                     std::ofstream(odir + "/dump_" + nm + ".bin", std::ios::binary).write(v.data(), std::streamsize(sz));
                 }
             }
-            printf("f%d interpolated %u\n", f, interp);
+            printf("f%d interpolated %u, record %.2f ms\n", f, interp, g_rec_ms);
         }
         if (loop) {   // the last frame again and again (state keeps moving: timing only)
             h.set_pipe(getenv("OFG_VAL_PIPE") != nullptr);

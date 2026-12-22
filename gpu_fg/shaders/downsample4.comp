@@ -17,6 +17,7 @@ layout(push_constant, scalar) uniform P {
     int bbc, hlc_, uic;   // channel codes of bb, hl, ui: 4 = f32 RGBA, < 0 = 8-bit texture as copied (fg_common ld8)
     int stc;              // state 0x1 / 0xe / 0xf: 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
     int uia;              // 1: the UI texture's alpha into the HUD-less copy's .w (blend_lite's UI recomposition), else 0
+    int loc;              // lrgb (state 0x11): 0 = f32 RGBA, < 0 = f16 (fg_common ld8 kind 3)
 } p;
 
 void main() {
@@ -70,7 +71,7 @@ void main() {
     if ((x & 3) != 0 || (y & 3) != 0 || lx >= p.Wl || ly >= p.Hl) return;
     precise vec3 q = s * 0.0625;   // = s / 16 exactly
     precise float lm = l4 * 0.25;  // = / 4 exactly
-    V4Buf(p.lrgb).v[ly * p.Wl + lx] = vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0);
+    stv(p.lrgb, p.loc != 0 ? p.loc : 4, ly * p.Wl + lx, vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0));
     FBuf(p.lluma).v[ly * p.Wl + lx] = q16rz(lm);
     FBuf(p.lmask).v[ly * p.Wl + lx] = mi != 0u ? 1.0 : 0.0;
 }

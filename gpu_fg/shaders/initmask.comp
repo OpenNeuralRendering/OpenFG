@@ -5,11 +5,11 @@
 // 0x14 = q16((sat(((r + g) + b) / 3), 0)) of the low RGB 0x11.
 #include "fg_common.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
-layout(push_constant, scalar) uniform P { uint64_t src, o; int W, H; } p;
+layout(push_constant, scalar) uniform P { uint64_t src, o; int W, H, sc; } p;   // sc: src code (0 = f32 RGBA, < 0 = f16)
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= p.W || y >= p.H) return;
-    vec4 c = fetch(Img(p.src, p.W, p.H, 4), x, y);
+    vec4 c = ldv(Img(p.src, p.W, p.H, p.sc != 0 ? p.sc : 4), x, y);
     precise float rg = c.x + c.y;
     precise float s = c.z + rg;
     int i = y * p.W + x;

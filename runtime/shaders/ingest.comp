@@ -17,7 +17,7 @@ layout(push_constant, scalar) uniform P {
 
 // formats (runtime.cpp Fmt)
 const int F_RGBA8 = 1, F_BGRA8 = 2, F_RGB10A2 = 3, F_RGBA16F = 4, F_RG16F = 5, F_RG32F = 6, F_R32F = 7, F_R16F = 8,
-          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12, F_RGB9E5 = 13;
+          F_R16 = 9, F_R11G11B10F = 10, F_RGBA32F = 11, F_D24 = 12, F_RGB9E5 = 13, F_BGR10A2 = 14;
 
 uint ld(uint byte_off) { return UBuf(p.src).v[byte_off >> 2]; }
 // DXGI_FORMAT_R9G9B9E5_SHAREDEXP / VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: 9-bit RGB mantissas + 5-bit shared exponent (bias 15)
@@ -50,10 +50,11 @@ void main() {
         v = vec4(fdiv(float(w & 255u), 255.0), fdiv(float((w >> 8) & 255u), 255.0), fdiv(float((w >> 16) & 255u), 255.0),
                  fdiv(float(w >> 24), 255.0));
         if (p.fmt == F_BGRA8) v = v.zyxw;
-    } else if (p.fmt == F_RGB10A2) {
+    } else if (p.fmt == F_RGB10A2 || p.fmt == F_BGR10A2) {
         uint w = ld(row + uint(sx) * 4u);
         v = vec4(fdiv(float(w & 1023u), 1023.0), fdiv(float((w >> 10) & 1023u), 1023.0), fdiv(float((w >> 20) & 1023u), 1023.0),
                  fdiv(float(w >> 30), 3.0));
+        if (p.fmt == F_BGR10A2) v = v.zyxw;
     } else if (p.fmt == F_RGBA16F) {
         uint o = row + uint(sx) * 8u;
         v = vec4(unpackHalf2x16(ld(o)), unpackHalf2x16(ld(o + 4u)));

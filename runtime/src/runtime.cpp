@@ -46,7 +46,7 @@ namespace {
 thread_local std::string g_create_error;   // OfgGetLastError(null): the last create on the calling thread
 
 // texture formats the ingest / pack_out kernels know (codes as in the shaders)
-enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24, F_RGB9E5 = 13 };
+enum Fmt { F_NONE = 0, F_RGBA8 = 1, F_BGRA8, F_RGB10A2, F_RGBA16F, F_RG16F, F_RG32F, F_R32F, F_R16F, F_R16, F_R11G11B10F, F_RGBA32F, F_D24, F_RGB9E5 = 13, F_BGR10A2 };   // F_BGR10A2: VK_FORMAT_A2R10G10B10 (R and B swapped)
 
 #ifdef _WIN32
 Fmt fmt_of(DXGI_FORMAT f) {
@@ -76,6 +76,7 @@ Fmt fmt_of_vk(uint32_t f) {
         return F_RGBA8;
     case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: return F_BGRA8;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return F_RGB10A2;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return F_BGR10A2;
     case VK_FORMAT_R16G16B16A16_SFLOAT: return F_RGBA16F;
     case VK_FORMAT_R16G16_SFLOAT: return F_RG16F;
     case VK_FORMAT_R32G32_SFLOAT: return F_RG32F;
@@ -97,6 +98,7 @@ uint32_t bpp(Fmt f) {
     default: return 4;
     }
 }
+bool rgb10(Fmt f) { return f == F_RGB10A2 || f == F_BGR10A2; }
 uint32_t pitch_of(uint32_t w, Fmt f) { return (w * bpp(f) + 255u) & ~255u; }
 
 // push constants packed as the plan runner does: u64 addresses 8-aligned, 4-byte scalars in order
@@ -167,7 +169,10 @@ struct OfgContext {
     // where the Downsample reads bb, HUD-less and UI this frame, and how (4: f32 copy; < 0: 8-bit texture as copied)
     uint64_t a_bb = 0, a_hl = 0, a_ui = 0;
     int c_bb = 4, c_hl = 4, c_ui = 4;
-    int c_st = 4;   // full-size state 0x1 / 0xe / 0x2 / 0xf: f16 RGBA in the preset C chain (it only holds f16 values)   // 10-bit / FP16 outputs: f32 out, no 8-bit step; FP16 = scRGB, worked on in PQ
+    uint64_t a_dep = 0, a_mv = 0;   // where imp reads depth and MVs (c 0: in_depth / in_mv, < 0: the copy as is)
+    int c_dep = 0, c_mv = 0;
+    int c_lo = 0;   // low-size colour 0x11: f16 RGBA (q16 values; -(lw * 8 + 3))
+    int c_st = 4;   // full-size state 0x1 / 0xe / 0x2 / 0xf: f16 RGBA (it only holds f16 values)   // 10-bit / FP16 outputs: f32 out, no 8-bit step; FP16 = scRGB, worked on in PQ
     float ui_thr = 0.f;
     // full-size MV warp where f-1 and f agree (blend_lite hmv; OfgCreateInfo.sharp_warp, or OFG_HQ_WARP = threshold for tests)
     float hq_thr = 0.f;
@@ -313,7 +318,18 @@ struct OfgContext {
         return {v ? reinterpret_cast<void*>(uintptr_t(v->image)) : nullptr, t.state, v ? v->format : 0, bpp(fout)};
     }
 
+    Fmt fmt_raw(uint32_t f) const {   // DXGI_FORMAT, or VkFormat on the Vulkan host
+#ifdef _WIN32
+        if (!vk) return fmt_of(DXGI_FORMAT(f));
+#endif
+        return fmt_of_vk(f);
+    }
+    bool is8(Fmt f) const { return f == F_RGBA8 || f == F_BGRA8; }   // read as copied
+
     void create(const OfgCreateInfo& ci, const OfgVkDevice* vd);
+    void describe(Slot& s, const TexD& dt, const TexD& mt, const TexD& h, const TexD& u, uint32_t rw, uint32_t rh) const;
+    void slot_bufs(Slot& s, const Slot& d);
+    void in_bufs(const Slot& s);
     void frame_inputs(void* cl, uint32_t slot, const OfgFrameInputs& in);
     bool generate(void* cl, uint32_t slot, const OfgGenerateDesc& d, OfgAfterFrameFn after = nullptr, void* user = nullptr);
     bool generate_indexed(void* cl, uint32_t slot, const OfgTexture& bb, const OfgTexture& out, uint32_t k, uint32_t n);
@@ -373,21 +389,17 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     W2 = gdiv(W, 16 * ka) * 16 * ka, H2 = gdiv(H, 16 * ka) * 16 * ka;
     wl = W2 / ka, hl = H2 / ka;
     raw_bb = ci.format;
-#ifdef _WIN32
-    fout = vk ? fmt_of_vk(ci.format) : fmt_of(DXGI_FORMAT(ci.format));
-#else
-    fout = fmt_of_vk(ci.format);
-#endif
-    if (fout != F_RGBA8 && fout != F_BGRA8 && fout != F_RGB10A2 && fout != F_RGBA16F && fout != F_RGB9E5)
+    fout = fmt_raw(ci.format);
+    if (fout != F_RGBA8 && fout != F_BGRA8 && !rgb10(fout) && fout != F_RGBA16F && fout != F_RGB9E5)
         throw std::invalid_argument("backbuffer format " + std::to_string(ci.format) + " not supported (RGBA8, BGRA8, RGB10A2, RGBA16F, R9G9B9E5)");
-    wide = fout == F_RGB10A2 || fout == F_RGBA16F || fout == F_RGB9E5;
-    c_st = -int(W * 8 + 3);
-    if (ci.preset == OFG_PRESET_A) {   // its output chain writes RGBA8 and reads the state as f32
+    wide = rgb10(fout) || fout == F_RGBA16F || fout == F_RGB9E5;
+    c_st = -int(W * 8 + 3), c_lo = -int(lw * 8 + 3);
+    if (ci.preset == OFG_PRESET_A) {   // its output chain writes RGBA8
         if (fout == F_RGBA16F || fout == F_RGB9E5) throw std::invalid_argument("preset A: HDR (RGBA16F / R9G9B9E5) not supported yet");
-        wide = false, c_st = 4;
+        wide = false;
     }
     hdr = fout == F_RGBA16F || fout == F_RGB9E5;
-    if (hdr10 && (fout != F_RGB10A2 || A)) hdr10 = false;   // HDR10 working space: preset C on an RGB10A2 swapchain
+    if (hdr10 && (!rgb10(fout) || A)) hdr10 = false;   // HDR10 working space: preset C on an RGB10A2 swapchain
     auto c32 = [](uint32_t x) { return (x + 31) / 32 * 32; };
     Wt = c32(lw / 2), Ht = c32(lh / 2);
     uint32_t w2 = lw / 2, h2 = lh / 2, pw_ = Wt - w2, ph_ = Ht - h2;
@@ -401,7 +413,16 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&OfgGetAbiVersion), &self);
         wchar_t p[MAX_PATH] = {};
         GetModuleFileNameW(self, p, MAX_PATH);
-        spv = fs::path(p).parent_path() / L"openfg";
+        const fs::path dir = fs::path(p).parent_path();
+        spv = dir / L"openfg";
+        // openfg-amd.asi (OptiScaler\plugins): openfg-amd\shaders beside the plugin or up to two folders above, as its
+        // menu texts (openfg-amd\lang)
+        std::error_code ec;
+        if (!fs::is_directory(spv, ec))
+            for (fs::path d = dir; ; d = d.parent_path()) {
+                if (fs::exists(d / L"openfg-amd" / L"shaders" / L"fill32.spv", ec)) { spv = d / L"openfg-amd" / L"shaders"; break; }
+                if (d == dir.parent_path().parent_path() || !d.has_parent_path() || d == d.parent_path()) break;
+            }
 #else
         Dl_info self{};
         dladdr(reinterpret_cast<void*>(&OfgGetAbiVersion), &self);
@@ -501,8 +522,8 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     // copied, and without a UI texture path C only needs the 4-byte UI words): 44 bytes a pixel less in the usual case
     mk("in_depth", F * 4), mk("in_mv", F * 8), mk("M", 256), mk("mfit_part", kMfitGroups * 77 * 4);
     for (auto& x : st) {
-        x.s0e = gpu->create(F * 16), x.s11 = gpu->create(Lf * 16), x.s13 = gpu->create(Lf * 4);
-        if (!A) x.s0f = gpu->create(F * 16);   // HUD-less copy: preset C only
+        x.s0e = gpu->create(F * 8), x.s11 = gpu->create(Lf * 8), x.s13 = gpu->create(Lf * 4);
+        if (!A) x.s0f = gpu->create(F * 8);   // HUD-less copy: preset C only (both f16 RGBA)
         x.s14 = gpu->create(Lf * 8), x.s07 = gpu->create(Lf * 4), x.s15 = gpu->create(Lf * 4), x.s21 = gpu->create(Hf * 4);
         x.s23 = gpu->create(Hf * 4), x.lz = gpu->create(Hf * 4);
     }
@@ -510,9 +531,8 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     for (auto [nm, sz] : std::initializer_list<std::pair<const char*, uint64_t>>{
              {"r_12", Lf * 4}, {"zero", Lf * 4}, {"r_20", Hf * 8}, {"keys", Hf * 8}, {"p2c", Hf * 8}, {"r_2c", Hf * 4}, {"bits", Hf * 4}, {"flags", Hf * 4},
              {"S0", Hf * 12}, {"T", uint64_t(Wt) * Ht * 48 * 2}, {"r_18", Lf * 4}, {"r_16", Lf * 8}, {"r_17", Lf * 8}, {"k25", Hf * 8},
-             {"k26", Hf * 8}, {"r_1f", Hf * 8}, {"gout8", F * 4}, {"dl1_out", uint64_t(Wt) * Ht * 16 * 4}, {"out_raw", raw}, {"bb_raw", raw}})
+             {"k26", Hf * 8}, {"r_1f", Hf * 8}, {"dl1_out", uint64_t(Wt) * Ht * 16 * 4}, {"out_raw", raw}, {"bb_raw", raw}})
         mk(nm, sz);
-    if (wide) mk("gout", F * 16);
     // pyramid buffers of the Prev2Curr pull / push (fg_gpu.py: S1..S4, L1..L(s+4), SL4.., A0..A5, Q0..Q5, P1, PP*, PG*,
     // Lsp, PF1..PFps)
     {
@@ -542,7 +562,7 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     if (A) {   // fg_gpu.py build_a
         const uint64_t Fl = uint64_t(wl) * hl;
         for (auto [nm, sz] : std::initializer_list<std::pair<const char*, uint64_t>>{
-                 {"oa", F * 8}, {"ob", F * 8}, {"om", F * 4}, {"pa", Fl * 8}, {"pb", Fl * 8}, {"pm", Fl * 2}, {"osig", Fl * 4}, {"mask", F * 4}})
+                 {"oa", F * 8}, {"ob", F * 8}, {"om", F * 4}, {"pa", Fl * 8}, {"pb", Fl * 8}, {"pm", Fl * 2}, {"osig", Fl * 4}, {"mask", F * 4}, {"gout8", F * 4}})
             mk(nm, sz);
         uint32_t w = W, h = H;
         for (int lv = 1; lv <= 4; ++lv) {   // OutputPull levels
@@ -575,6 +595,18 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
         for (const char* nm : {"downsample_a", "fused", "osig", "opull", "opl", "opush"}) K(nm);
     else
         K(d2 == 4 ? "downsample4" : "downsample"), K("blend_lite");
+    // the inputs the host expects: their slot copies and the first real frame's input buffers made now, not while the
+    // host's list records the first frames (59 MB each at 1440p, tens of ms on a full VRAM)
+    if (ci.size >= offsetof(OfgCreateInfo, render_height) + sizeof ci.render_height) {
+        TexD t[4];
+        for (int i = 0; i < 4; ++i) t[i].f = fmt_raw(ci.inputs[i].format), t[i].w = ci.inputs[i].width, t[i].h = ci.inputs[i].height;
+        Slot d;
+        describe(d, t[0], t[1], t[2], t[3], ci.render_width, ci.render_height);
+        if (d.fd != F_NONE && d.fm != F_NONE && d.dw && d.dh && d.mw && d.mh) {
+            for (auto& s : slots) slot_bufs(s, d);
+            in_bufs(d);
+        }
+    }
     auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 #ifdef _WIN32
     const auto* d3d = dynamic_cast<const D3dGpu*>(gpu.get());
@@ -610,41 +642,52 @@ static bool invert4(const float m[16], float out[16]) {
     return true;
 }
 
-void OfgContext::frame_inputs(void* cl, uint32_t si, const OfgFrameInputs& in) {
-    Slot& s = slots[si % OFG_SLOTS];
-    s.valid = false;
-    const TexD dt = tex(in.depth), mt = tex(in.motion_vectors);
-    if (!dt.img.res || !mt.img.res) throw std::invalid_argument("depth and motion vectors are required");
+// the slot's sizes and formats for these inputs (the host's textures, or OfgCreateInfo.inputs)
+void OfgContext::describe(Slot& s, const TexD& dt, const TexD& mt, const TexD& h, const TexD& u, uint32_t rw, uint32_t rh) const {
     s.fd = dt.f, s.fm = mt.f;
-    if (!s.fd || s.fm == F_NONE) throw std::invalid_argument("depth / MV format not supported: " + std::to_string(dt.raw) + " / " + std::to_string(mt.raw));
-    s.dw = in.render_width ? std::min<uint32_t>(in.render_width, dt.w) : dt.w;
-    s.dh = in.render_height ? std::min<uint32_t>(in.render_height, dt.h) : dt.h;
+    s.dw = rw ? std::min<uint32_t>(rw, dt.w) : dt.w;
+    s.dh = rh ? std::min<uint32_t>(rh, dt.h) : dt.h;
     // MVs: the same render area when they are at depth size, else the whole texture
     s.mw = mt.w == dt.w && mt.h == dt.h ? s.dw : mt.w;
     s.mh = mt.w == dt.w && mt.h == dt.h ? s.dh : mt.h;
+    s.fh = s.fu = F_NONE;
+    if (const Fmt f = h.f; f != F_NONE && f != F_RG16F && f != F_RG32F && f != F_R32F && f != F_R16F && f != F_R16 && f != F_D24)
+        s.fh = f, s.hw = std::min<uint32_t>(h.w, W), s.hh = std::min<uint32_t>(h.h, H);
+    if (const Fmt f = u.f; f == F_RGBA8 || f == F_BGRA8 || rgb10(f) || f == F_RGBA16F || f == F_RGBA32F)
+        s.fu = f, s.uw = std::min<uint32_t>(u.w, W), s.uh = std::min<uint32_t>(u.h, H);
+}
+
+// the copies of slot s for inputs as d describes
+void OfgContext::slot_bufs(Slot& s, const Slot& d) {
+    ensure(s.depth, uint64_t(pitch_of(d.dw, d.fd)) * d.dh);
+    ensure(s.mv, uint64_t(pitch_of(d.mw, d.fm)) * d.mh);
+    if (d.fh != F_NONE) ensure(s.hl, uint64_t(pitch_of(d.hw, d.fh)) * d.hh);
+    if (d.fu != F_NONE) ensure(s.ui, uint64_t(pitch_of(d.uw, d.fu)) * d.uh);
+}
+
+// the frame-size buffers begin_pair takes for a slot like s (made there too when missing)
+void OfgContext::in_bufs(const Slot& s) {
+    const uint64_t F = uint64_t(W) * H;
+    if (!is8(fout)) mk("in_bb", F * 16);
+    if (s.fh != F_NONE && !(is8(s.fh) && s.hw == W && s.hh == H)) mk("in_hl", F * 16);
+    if (s.fu != F_NONE && !(is8(s.fu) && s.uw == W && s.uh == H)) mk("in_ui", F * 16);
+    if (s.fu == F_NONE) mk("in_ui8", F * 4);
+}
+
+void OfgContext::frame_inputs(void* cl, uint32_t si, const OfgFrameInputs& in) {
+    Slot& s = slots[si % OFG_SLOTS];
+    s.valid = false;
+    const TexD dt = tex(in.depth), mt = tex(in.motion_vectors), h = tex(in.hudless), u = tex(in.ui);
+    if (!dt.img.res || !mt.img.res) throw std::invalid_argument("depth and motion vectors are required");
+    describe(s, dt, mt, h.img.res ? h : TexD{}, u.img.res ? u : TexD{}, in.render_width, in.render_height);
+    if (!s.fd || s.fm == F_NONE) throw std::invalid_argument("depth / MV format not supported: " + std::to_string(dt.raw) + " / " + std::to_string(mt.raw));
     prof_add(Gpu::kSlots - 1, true);
     gpu->bind(cl, Gpu::kSlots - 1);
-    ensure(s.depth, uint64_t(pitch_of(s.dw, s.fd)) * s.dh);
+    slot_bufs(s, s);
     gpu->copy_texture_to_buffer(dt.img, s.depth, 0, pitch_of(s.dw, s.fd), s.dw, s.dh);
-    ensure(s.mv, uint64_t(pitch_of(s.mw, s.fm)) * s.mh);
     gpu->copy_texture_to_buffer(mt.img, s.mv, 0, pitch_of(s.mw, s.fm), s.mw, s.mh);
-    s.fh = s.fu = F_NONE;
-    if (const TexD h = tex(in.hudless); h.img.res) {
-        const Fmt f = h.f;
-        if (f != F_NONE && f != F_RG16F && f != F_RG32F && f != F_R32F && f != F_R16F && f != F_R16 && f != F_D24) {
-            s.fh = f, s.hw = std::min<uint32_t>(h.w, W), s.hh = std::min<uint32_t>(h.h, H);
-            ensure(s.hl, uint64_t(pitch_of(s.hw, f)) * s.hh);
-            gpu->copy_texture_to_buffer(h.img, s.hl, 0, pitch_of(s.hw, f), s.hw, s.hh);
-        }
-    }
-    if (const TexD u = tex(in.ui); u.img.res) {
-        const Fmt f = u.f;
-        if (f == F_RGBA8 || f == F_BGRA8 || f == F_RGB10A2 || f == F_RGBA16F || f == F_RGBA32F) {
-            s.fu = f, s.uw = std::min<uint32_t>(u.w, W), s.uh = std::min<uint32_t>(u.h, H);
-            ensure(s.ui, uint64_t(pitch_of(s.uw, f)) * s.uh);
-            gpu->copy_texture_to_buffer(u.img, s.ui, 0, pitch_of(s.uw, f), s.uw, s.uh);
-        }
-    }
+    if (s.fh != F_NONE) gpu->copy_texture_to_buffer(h.img, s.hl, 0, pitch_of(s.hw, s.fh), s.hw, s.hh);
+    if (s.fu != F_NONE) gpu->copy_texture_to_buffer(u.img, s.ui, 0, pitch_of(s.uw, s.fu), s.uw, s.uh);
     gpu->unbind();
     s.mvs[0] = in.mv_scale[0], s.mvs[1] = in.mv_scale[1];
     bool zero = true;
@@ -673,12 +716,9 @@ void OfgContext::real_frame(const Slot& s) {
     const int inv = s.inverted;
 
     if (history == 0) {   // 0x3a680: ClearFloat4 of 0x1, 0x7, 0xa, 0x9; the rest of the state zero (fg_gpu.py --from0)
-        if (c_st < 0) fill(p.s0e, uint64_t(W) * H * 2, 0x38003800u, 0x3C000000u, 0x38003800u, 0x3C000000u), fill(p.s0f, uint64_t(W) * H * 2, 0, 0, 0, 0);
-        else {
-            fill(p.s0e, uint64_t(W) * H * 4, fbits(0.5f), fbits(0.5f), 0, fbits(1.f));
-            if (!A) fill(p.s0f, uint64_t(W) * H * 4, 0, 0, 0, 0);
-        }
-        fill(p.s11, Lf * 4, 0, 0, 0, 0), fill(p.s13, Lf, 0, 0, 0, 0), fill(p.s14, Lf * 2, 0, 0, 0, 0);
+        fill(p.s0e, uint64_t(W) * H * 2, 0x38003800u, 0x3C000000u, 0x38003800u, 0x3C000000u);   // (0.5, 0.5, 0, 1) in f16
+        if (!A) fill(p.s0f, uint64_t(W) * H * 2, 0, 0, 0, 0);
+        fill(p.s11, Lf * 2, 0, 0, 0, 0), fill(p.s13, Lf, 0, 0, 0, 0), fill(p.s14, Lf * 2, 0, 0, 0, 0);
         uint32_t h = fbits(0.5f), q = fbits(float(128.0 / 255.0));
         fill(p.s07, Lf, h, h, h, h), fill(p.s15, Lf, 0, 0, 0, 0), fill(p.s21, Hf, 0, 0, 0, 0), fill(p.s23, Hf, q, q, q, q);
         run("linz", gdiv(uint32_t(Hf), 256), 1, 1, PC().a(p.s21).a(p.lz).u(uint32_t(Hf)).f(1.0f).i(1));
@@ -704,27 +744,27 @@ void OfgContext::real_frame(const Slot& s) {
     const uint64_t Ma = B("M").addr, Mia = B("M").addr + 64;
     const int iw = int(hw), ih = int(hh), jw = int(lw), jh = int(lh);
 
-    // 4. DownsampleRGBAndEstimateUIFused (N = d2: low outputs at l; A: alpha_flag 0, no HUD-less copy, f32 inputs)
+    // 4. DownsampleRGBAndEstimateUIFused (N = d2: low outputs at l; A: alpha_flag 0, no HUD-less copy)
     if (A)
         run("downsample_a", gdiv(W, 32), gdiv(H, 32), 1, PC().a(a_bb).a(a_hl).a(a_ui).a(p.s0e).a(c.s0e).a(uint64_t(0)).a(c.s11).a(B("r_12")).a(c.s13)
-                                            .i(int(W)).i(int(H)).i(int(hw)).i(int(hh)).f(invW).f(invH));
+                                            .i(int(W)).i(int(H)).i(int(hw)).i(int(hh)).f(invW).f(invH).i(c_bb).i(c_ui).i(c_st).i(c_lo));
     else
         run(d2 == 4 ? "downsample4" : "downsample", gdiv(W, 32), gdiv(H, 32), 1,
             PC().a(pair_rc ? a_hl : a_bb).a(pair_rc ? a_bb : a_hl).a(a_ui).a(p.s0e).a(c.s0e).a(c.s0f).a(c.s11).a(B("r_12")).a(c.s13).i(int(W)).i(int(H)).i(jw).i(jh)
-                .f(invW).f(invH).i(pair_rc ? c_hl : c_bb).i(pair_rc ? c_bb : c_hl).i(c_ui).i(c_st).i(s.fu != F_NONE ? 1 : 0));
+                .f(invW).f(invH).i(pair_rc ? c_hl : c_bb).i(pair_rc ? c_bb : c_hl).i(c_ui).i(c_st).i(s.fu != F_NONE ? 1 : 0).i(c_lo));
     // 5. InputMvecProcessing
-    run("imp", g16(hw, hh), PC().a(B("in_depth")).a(B("in_mv")).a(B("r_20")).a(c.s21).i(iw).i(ih).i(int(rw)).i(int(rh))
-                               .f(1.0 / rw).f(1.0 / rh).f(1.0 / rw).f(1.0 / rh).f(s.mvs[0]).f(s.mvs[1]).f(1.0f).i(inv));
+    run("imp", g16(hw, hh), PC().a(a_dep).a(a_mv).a(B("r_20")).a(c.s21).i(iw).i(ih).i(int(rw)).i(int(rh))
+                               .f(1.0 / rw).f(1.0 / rh).f(1.0 / rw).f(1.0 / rh).f(s.mvs[0]).f(s.mvs[1]).f(1.0f).i(inv).i(c_dep).i(c_mv).f(1.0 / hw).f(1.0 / hh));
     // the linear depth the generated frames' interm_scatter reads (near 1, depth_flag 1 as there)
     run("linz", gdiv(uint32_t(Hf), 256), 1, 1, PC().a(c.s21).a(c.lz).u(uint32_t(Hf)).f(1.0f).i(1));
     // 6. ClearUintMax + EstimatePrev2CurrScatter
     const float offx = float(1.0 / rw), offy = float(1.0 / rh);
     run("clear64", gdiv(uint32_t(Hf), 256), 1, 1, PC().a(B("keys")).u(uint32_t(Hf)).u(0x7FFFFFFFu).u(0x7FFFFFFFu));
     run("p2c_scatter", g16(hw, hh), PC().a(B("r_20")).a(c.s21).a(B("keys")).a(c.s23).a(Ma).i(iw).i(ih).f(offx).f(offy)
-                                       .f(double(H) * H / 900.0).f(double(H) * H / 10000.0).f(1.0f).i(inv));
+                                       .f(double(H) * H / 900.0).f(double(H) * H / 10000.0).f(1.0f).i(inv).f(1.0 / hw).f(1.0 / hh));
     // Prev2CurrUnpackPull + close + L1..L4
     run("unpack", g16(hw, hh), PC().a(B("r_20")).a(p.s21).a(p.s23).a(B("keys")).a(B("p2c")).a(B("r_2c")).a(B("bits")).a(Mia).i(iw).i(ih)
-                                  .f(offx).f(offy).f(40.0f).f(1.0f).f(600.0f).i(inv));
+                                  .f(offx).f(offy).f(40.0f).f(1.0f).f(600.0f).i(inv).f(1.0 / hw).f(1.0 / hh));
     run("close", g16(hw, hh), PC().a(B("bits")).a(B("p2c")).a(B("flags")).a(B("S0")).i(iw).i(ih));
     auto L = [&](uint32_t kk) -> Buffer& { return b.at("L" + std::to_string(kk)); };
     for (uint32_t kk = 1; kk <= 4; ++kk) {
@@ -803,14 +843,14 @@ void OfgContext::real_frame(const Slot& s) {
     run("q16", gdiv(uint32_t(Hf * 2), 256), 1, 1, PC().a(B("p2c")).u(uint32_t(Hf * 2)));
     // Scatter3d (0x28 at h -> 0x15 at l, cleared to 1.0)
     run("fill32", gdiv(uint32_t(Lf), 256), 1, 1, PC().a(c.s15).u(uint32_t(Lf)).u(0x3F800000u));
-    run("scatter3d", g16(lw, lh), PC().a(B("p2c")).a(c.s15).i(jw).i(jh).i(iw).i(ih).i(0));
+    run("scatter3d", g16(lw, lh), PC().a(B("p2c")).a(c.s15).i(jw).i(jh).i(iw).i(ih).i(0).f(1.0 / lw).f(1.0 / lh));
     if (history == 0) {   // InitMvecQualityMask in place of the DL1Net
-        run("initmask", g16(lw, lh), PC().a(c.s11).a(c.s14).i(jw).i(jh));
+        run("initmask", g16(lw, lh), PC().a(c.s11).a(c.s14).i(jw).i(jh).i(c_lo));
         return;
     }
     // DL1Net_Input
     run("dl1_input", g16(2 * Wt, 2 * Ht), PC().a(p.s11).a(c.s11).a(c.s15).a(p.s15).a(p.s14).a(B("r_12")).a(p.s07).a(B("r_20")).a(B("p2c")).a(B("r_2c"))
-                                              .a(B("T")).a(B("r_18")).a(c.s14).i(jw).i(jh).i(iw).i(ih).i(int(Wt)).i(int(Ht)).i(int(pl)).i(int(pt)));
+                                              .a(B("T")).a(B("r_18")).a(c.s14).i(jw).i(jh).i(iw).i(ih).i(int(Wt)).i(int(Ht)).i(int(pl)).i(int(pt)).i(c_lo).f(1.0 / lw).f(1.0 / lh));
     // DL1Net, f16 -> f32
     net->dl1();
     // DL1Net_Output
@@ -831,18 +871,18 @@ void OfgContext::gen_frame(int k, int N, const OfgTexture& out) {
     run("interm_scatter", gdiv(hw, 16), gdiv(hh, 16), 2,
         PC().a(B("r_20")).a(B("p2c")).a(c.lz).a(p.lz).a(B("k25")).a(B("k26")).i(int(hw)).i(int(hh)).f(double(H) * H / 10000.0).f(40.0f).f(1.0f).f(t).i(1)
             .f(1.0f / float(hw)).f(1.0f / float(hh)).f(1.0f / float(double(H) * H / 10000.0)));
-    run("wbw", g16(hw, hh), PC().a(B("r_16")).a(B("r_17")).a(B("k25")).a(B("k26")).a(B("r_1f")).i(int(hw)).i(int(hh)).i(int(lw)).i(int(lh)));
+    run("wbw", g16(hw, hh), PC().a(B("r_16")).a(B("r_17")).a(B("k25")).a(B("k26")).a(B("r_1f")).i(int(hw)).i(int(hh)).i(int(lw)).i(int(lh)).f(1.0 / hw).f(1.0 / hh));
     const int rc = pair_rc;
     info.ui_recompose_active = rc ? 1 : 0;
-    if (A) gen_a(t);
-    else run("blend_lite", g16(W, H), PC().a(p.s0e).a(c.s0e).a(B("k25")).a(B("k26")).a(B("r_1f")).a(p.s0f).a(c.s0f).a(wide ? B("gout").addr : uint64_t(0)).i(int(W)).i(int(H)).i(int(hw))
-                                    .i(int(hh)).f(t).f(float(1.0 / W)).f(float(1.0 / H)).i(wide ? 3 : 1).a(uint64_t(0)).a(wide ? uint64_t(0) : B("gout8").addr).i(c_st)
-                                    .a(hq_thr > 0.f ? B("in_mv").addr : uint64_t(0)).i(int(mv_rw)).i(int(mv_rh)).f(mv_s[0]).f(mv_s[1]).f(hq_thr).i(rc).f(last_presence & 2 ? cand_thr : 0.f).i(cubic ? 1 : 0).f(cand_gate).f(cand_pick));
     const uint32_t pitch = pitch_of(W, fout);
-    if (wide)
-        run("pack_out", g16(W, H), PC().a(uint64_t(0)).a(B("out_raw")).a(B("gout")).a(uint64_t(0)).u(pitch).i(int(W)).i(int(H)).i(int(fout)).i(2).f(0.0f).i(hdr ? hdr_x : hdr10 ? 5 : 0).i(0).i(0).f(pw));
-    else
+    if (A) {
+        gen_a(t);
         run("pack_out", g16(W, H), PC().a(B("gout8")).a(B("out_raw")).a(uint64_t(0)).a(uint64_t(0)).u(pitch).i(int(W)).i(int(H)).i(int(fout)).i(0).f(0.0f).i(0).i(0).i(0).f(pw));
+    } else   // the frame straight into out_raw in the output format
+        run("blend_lite", g16(W, H), PC().a(p.s0e).a(c.s0e).a(B("k25")).a(B("k26")).a(B("r_1f")).a(p.s0f).a(c.s0f).a(uint64_t(0)).i(int(W)).i(int(H)).i(int(hw))
+                                    .i(int(hh)).f(t).f(float(1.0 / W)).f(float(1.0 / H)).i(wide ? 3 : 1).a(uint64_t(0)).a(B("out_raw")).i(c_st)
+                                    .a(hq_thr > 0.f ? B("in_mv").addr : uint64_t(0)).i(int(mv_rw)).i(int(mv_rh)).f(mv_s[0]).f(mv_s[1]).f(hq_thr).i(rc).f(last_presence & 2 ? cand_thr : 0.f).i(cubic ? 1 : 0).f(cand_gate).f(cand_pick)
+                                    .u(pitch).i(int(fout)).i(hdr ? hdr_x : hdr10 ? 5 : 0).f(pw));
     gpu->copy_buffer_to_texture(B("out_raw"), pitch, img(out), W, H);
 }
 
@@ -852,7 +892,7 @@ void OfgContext::gen_a(float t) {
     State& c = st[cur];
     State& p = st[cur ^ 1];
     run("fused", W2 / 16, H2 / 16, 1, PC().a(p.s0e).a(c.s0e).a(c.s14).a(B("k25")).a(B("k26")).a(B("r_1f")).a(B("oa")).a(B("ob")).a(B("om")).a(B("pa"))
-                                          .a(B("pb")).a(B("pm")).i(int(W)).i(int(H)).i(int(hw)).i(int(hh)).i(int(W2)).i(int(H2)).i(int(ka)));
+                                          .a(B("pb")).a(B("pm")).i(int(W)).i(int(H)).i(int(hw)).i(int(hh)).i(int(W2)).i(int(H2)).i(int(ka)).i(c_st).f(1.0 / W).f(1.0 / H));
     net2->dl2(t);
     const Buffer& lo = net2->out2().b;
     run("osig", gdiv(wl * hl, 256), 1, 1, PC().a(lo).a(B("osig")).u(wl * hl));
@@ -923,28 +963,31 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt) {
     last_presence = presence, last_rc = pair_rc;
     // backbuffer, HUD-less and UI for the Downsample: 8-bit textures of the frame size are read as copied (the
     // shader decodes them as the ingest does); others go through the ingest into f32
-    auto is8 = [this](Fmt f) { return !A && (f == F_RGBA8 || f == F_BGRA8); };   // downsample_a reads f32
     auto code8 = [](Fmt f, uint32_t pitch) { return -int((pitch / 4) * 8 + (f == F_BGRA8 ? 2u : 1u)); };
     if (is8(fout)) a_bb = B("bb_raw").addr, c_bb = code8(fout, bp);
     else ingest(B("bb_raw"), fout, bp, W, H, mk("in_bb", uint64_t(W) * H * 16), W, H, 4, hdr ? hdr_x : hdr10 ? 5 : 0), a_bb = B("in_bb").addr, c_bb = 4;
     // a float HUD-less beside an scRGB/HDR backbuffer is linear float too; other formats are taken as the backbuffer's encoding
     const bool hl_float = s.fh == F_RGBA16F || s.fh == F_RGBA32F || s.fh == F_R11G11B10F || s.fh == F_RGB9E5;
-    if (s.fh == F_NONE && !A) a_hl = a_bb, c_hl = c_bb;
-    else if (s.fh == F_NONE) a_hl = a_bb, c_hl = 4;
+    if (s.fh == F_NONE) a_hl = a_bb, c_hl = c_bb;
     else if (is8(s.fh) && s.hw == W && s.hh == H) a_hl = s.hl.addr, c_hl = code8(s.fh, pitch_of(s.hw, s.fh));
-    else ingest(s.hl, s.fh, pitch_of(s.hw, s.fh), s.hw, s.hh, mk("in_hl", uint64_t(W) * H * 16), W, H, 4, hdr && hl_float ? hdr_x : hdr10 && s.fh == F_RGB10A2 ? 5 : 0), a_hl = B("in_hl").addr, c_hl = 4;
+    else ingest(s.hl, s.fh, pitch_of(s.hw, s.fh), s.hw, s.hh, mk("in_hl", uint64_t(W) * H * 16), W, H, 4, hdr && hl_float ? hdr_x : hdr10 && rgb10(s.fh) ? 5 : 0), a_hl = B("in_hl").addr, c_hl = 4;
     if (s.fu != F_NONE && is8(s.fu) && s.uw == W && s.uh == H) a_ui = s.ui.addr, c_ui = code8(s.fu, pitch_of(s.uw, s.fu));
     else if (s.fu != F_NONE) ingest(s.ui, s.fu, pitch_of(s.uw, s.fu), s.uw, s.uh, mk("in_ui", uint64_t(W) * H * 16), W, H, 4), a_ui = B("in_ui").addr, c_ui = 4;
     else {   // UI alpha as RGBA8 words: from the HUD-less (path C) or none
-        a_ui = mk("in_ui8", uint64_t(W) * H * (A ? 16 : 4)).addr, c_ui = A ? 4 : code8(F_RGBA8, W * 4);
+        a_ui = mk("in_ui8", uint64_t(W) * H * 4).addr, c_ui = code8(F_RGBA8, W * 4);
         if (s.fh != F_NONE && ui_thr > 0.f)
-            run("pack_out", g16(W, H), PC().a(uint64_t(0)).a(B("in_ui8")).a(a_bb).a(a_hl).u(0).i(int(W)).i(int(H)).i(A ? int(F_RGBA32F) : 0).i(1).f(ui_thr).i(0).i(c_bb)
+            run("pack_out", g16(W, H), PC().a(uint64_t(0)).a(B("in_ui8")).a(a_bb).a(a_hl).u(0).i(int(W)).i(int(H)).i(0).i(1).f(ui_thr).i(0).i(c_bb)
                                            .i(c_hl).f(pw));
-        else fill(B("in_ui8"), uint64_t(W) * H * (A ? 4 : 1), 0, 0, 0, 0);
+        else fill(B("in_ui8"), uint64_t(W) * H, 0, 0, 0, 0);
     }
     const uint32_t rw = std::min(s.dw, W), rh = std::min(s.dh, H);
-    ingest(s.depth, s.fd, pitch_of(s.dw, s.fd), s.dw, s.dh, B("in_depth"), rw, rh, 1);
-    ingest(s.mv, s.fm, pitch_of(s.mw, s.fm), s.mw, s.mh, B("in_mv"), rw, rh, 2);
+    // R32F depth and RG16F MVs at the render size are read by imp as copied; the camera fit (mfit) and the sharp warp
+    // (blend_lite hmv) read the f32 copies
+    const bool f32_in = s.est || hq_thr > 0.f;
+    if (s.fd == F_R32F && s.dw == rw && s.dh == rh && !f32_in) a_dep = s.depth.addr, c_dep = -int(pitch_of(s.dw, s.fd) / 4 * 8 + 4);
+    else ingest(s.depth, s.fd, pitch_of(s.dw, s.fd), s.dw, s.dh, B("in_depth"), rw, rh, 1), a_dep = B("in_depth").addr, c_dep = 0;
+    if (s.fm == F_RG16F && s.mw == rw && s.mh == rh && !f32_in) a_mv = s.mv.addr, c_mv = -int(pitch_of(s.mw, s.fm) / 4 * 8 + 5);
+    else ingest(s.mv, s.fm, pitch_of(s.mw, s.fm), s.mw, s.mh, B("in_mv"), rw, rh, 2), a_mv = B("in_mv").addr, c_mv = 0;
     mv_rw = rw, mv_rh = rh, mv_s[0] = s.mvs[0], mv_s[1] = s.mvs[1];
     Slot sc = s;
     sc.dw = rw, sc.dh = rh;
@@ -1037,9 +1080,15 @@ bool OfgContext::generate_indexed(void* cl, uint32_t si, const OfgTexture& bbt, 
 // so nothing is released or started from then on (a host's static destructors may still call OfgDestroy)
 static std::atomic<bool> g_exiting{false};
 
+namespace ofg {
+void set_process_exiting() { g_exiting = true; }
+bool is_process_exiting() { return g_exiting; }
+void drain_retired_contexts(uint32_t) {}
+}  // namespace ofg
+
 extern "C" {
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(OPENFG_NO_DLLMAIN)   // openfg-amd.asi has its own and calls set_process_exiting
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_DETACH && reserved) g_exiting = true;
     return TRUE;

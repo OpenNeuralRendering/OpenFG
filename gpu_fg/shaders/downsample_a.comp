@@ -14,10 +14,13 @@
 #include "fg_common.glsl"
 layout(local_size_x = 1024) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t bb, hl, ui, prev;           // (H, W, 4) f32
+    uint64_t bb, hl, ui, prev;           // prev, full: the state 0xe (stc)
     uint64_t full, hlc, lrgb, lluma, lmask;
     int W, H, Wl, Hl;
     float invW, invH;
+    int bbc, uic;   // channel codes of bb, ui: 4 = f32 RGBA, < 0 = 8-bit texture as copied (fg_common ld8)
+    int stc;        // state 0xe (full, prev): 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
+    int loc;        // lrgb (state 0x11): 0 = f32 RGBA, < 0 = f16
 } p;
 
 void main() {
@@ -29,16 +32,17 @@ void main() {
     float dl = 0.0;
     bool msk = false;
     if (in_) {
-        Img ui = Img(p.ui, p.W, p.H, 4);
+        Img ui = Img(p.ui, p.W, p.H, p.uic != 0 ? p.uic : 4);
         vec2 rbu = rect_bounds(float(p.W), p.invW), rbv = rect_bounds(float(p.H), p.invH);
         vec2 uv = pixel_uv(x, y, p.W, p.H, p.invW, p.invH);
-        vec4 c = V4Buf(p.bb).v[y * p.W + x];
+        vec4 c = ldv(Img(p.bb, p.W, p.H, p.bbc != 0 ? p.bbc : 4), x, y);
         float cu = rect1_lohi(uv.x, float(p.W), p.invW, rbu.x, rbu.y), cv = rect1_lohi(uv.y, float(p.H), p.invH, rbv.x, rbv.y);
         float a = sample_fast(ui, cu, cv, 1).w;
         msk = a > 0.4;
-        V4Buf(p.full).v[y * p.W + x] = vec4(q16rz(c.x), q16rz(c.y), q16rz(c.z), q16rz(a));
+        int stc = p.stc != 0 ? p.stc : 4;
+        stvq(p.full, stc, y * p.W + x, vec4(c.xyz, a));
         col = c.rgb;
-        precise float d = luma3(c.rgb) - luma3(V4Buf(p.prev).v[y * p.W + x].rgb);
+        precise float d = luma3(c.rgb) - luma3(ldv(Img(p.prev, p.W, p.H, stc), x, y).rgb);
         dl = abs(d);
     }
     precise vec3 r = col + subgroupShuffleXor(col, 1u);
@@ -51,7 +55,7 @@ void main() {
     int lx = x >> 1, ly = y >> 1;
     if ((x & 1) != 0 || (y & 1) != 0 || lx >= p.Wl || ly >= p.Hl) return;
     precise vec3 q = s * 0.25;   // = s / 4 exactly
-    V4Buf(p.lrgb).v[ly * p.Wl + lx] = vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0);
+    stv(p.lrgb, p.loc != 0 ? p.loc : 4, ly * p.Wl + lx, vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0));
     FBuf(p.lluma).v[ly * p.Wl + lx] = q16rz(lm);
     FBuf(p.lmask).v[ly * p.Wl + lx] = mi != 0u ? 1.0 : 0.0;
 }

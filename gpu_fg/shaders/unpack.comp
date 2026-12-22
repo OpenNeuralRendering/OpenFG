@@ -12,6 +12,7 @@ layout(push_constant, scalar) uniform P {
     int W, H;
     float offx, offy, tol, dscale, dmax;
     int inverted;
+    float rW, rH;   // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
 } p;
 
 const int64_t SENT = int64_t(0x7FFFFFFF7FFFFFFFul);
@@ -20,7 +21,7 @@ void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= p.W || y >= p.H) return;
     int i = y * p.W + x;
-    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    vec2 uv = pixel_uv_r(x, y, p.W, p.H, p.rW, p.rH);
     int64_t key = I64Buf(p.keys).v[i];
     bool empty = key == SENT;
     uint64_t ku = uint64_t(key);

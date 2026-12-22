@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What openfg-amd.asi needs of the NGX calling convention, written from the values and layouts a host passes at run
+// time (the same facts as OpenRR's asi/src/rr_ngx_abi.hpp and the legacy plugin's onr_asi/ngx.h), under the names the
+// plugin's sources use. Only what the plugin and its tests touch is declared; the rest of a struct is padding of the
+// right size. This file is ours and replaces the header of TheAutomatic's OpenFG asi-plugin branch.
+#pragma once
+
+#if defined(__GNUC__) && defined(__x86_64__)
+#define OFG_NGX_MSABI __attribute__((ms_abi))
+#else
+#define OFG_NGX_MSABI
+#endif
+
+#include <cstddef>
+#include <cstdint>
+
+struct ID3D11Resource;
+struct ID3D12Resource;
+
+// result codes: 1 is success, failures carry 0xBAD in the top bits and a reason below
+enum NVSDK_NGX_Result : uint32_t {
+    NVSDK_NGX_Result_Success = 0x1,
+    NVSDK_NGX_Result_Fail = 0xBAD00000,
+    NVSDK_NGX_Result_FAIL_FeatureNotSupported = NVSDK_NGX_Result_Fail | 1,
+    NVSDK_NGX_Result_FAIL_FeatureNotFound = NVSDK_NGX_Result_Fail | 4,
+    NVSDK_NGX_Result_FAIL_InvalidParameter = NVSDK_NGX_Result_Fail | 5,
+    NVSDK_NGX_Result_FAIL_NotInitialized = NVSDK_NGX_Result_Fail | 7,
+    NVSDK_NGX_Result_FAIL_MissingInput = NVSDK_NGX_Result_Fail | 10,
+    NVSDK_NGX_Result_FAIL_UnableToInitializeFeature = NVSDK_NGX_Result_Fail | 11,
+};
+#define NVSDK_NGX_FAILED(r) ((uint32_t(r) & 0xFFF00000u) == uint32_t(NVSDK_NGX_Result_Fail))
+#define NVSDK_NGX_SUCCEED(r) (!NVSDK_NGX_FAILED(r))
+
+enum NVSDK_NGX_Feature : int32_t {
+    NVSDK_NGX_Feature_SuperSampling = 1,
+    NVSDK_NGX_Feature_FrameGeneration = 11,
+    NVSDK_NGX_Feature_RayReconstruction = 13,
+};
+
+enum NVSDK_NGX_Version : uint32_t { NVSDK_NGX_Version_API = 0x15 };
+
+enum NVSDK_NGX_Feature_Support_Result : int32_t {
+    NVSDK_NGX_FeatureSupportResult_Supported = 0,
+    NVSDK_NGX_FeatureSupportResult_AdapterUnsupported = 4,
+    NVSDK_NGX_FeatureSupportResult_NotImplemented = 16,
+};
+
+// Init's common info: the DLL search paths first
+struct NVSDK_NGX_PathListInfo {
+    const wchar_t* const* Path;
+    unsigned int Length;
+};
+struct NVSDK_NGX_FeatureCommonInfo {
+    NVSDK_NGX_PathListInfo PathListInfo;
+    void* InternalData;
+    void* LoggingCallback;
+    int32_t MinimumLoggingLevel;
+    bool DisableOtherLoggingSinks;
+};
+
+struct NVSDK_NGX_FeatureDiscoveryInfo {
+    NVSDK_NGX_Version SDKVersion;
+    NVSDK_NGX_Feature FeatureID;
+    alignas(8) uint8_t Identifier[32];   // application id or project description, not read
+    const wchar_t* ApplicationDataPath;
+    const NVSDK_NGX_FeatureCommonInfo* FeatureInfo;
+};
+static_assert(offsetof(NVSDK_NGX_FeatureDiscoveryInfo, ApplicationDataPath) == 40 &&
+              offsetof(NVSDK_NGX_FeatureDiscoveryInfo, FeatureInfo) == 48, "discovery layout");
+
+struct NVSDK_NGX_FeatureRequirement {
+    NVSDK_NGX_Feature_Support_Result FeatureSupported;
+    unsigned int MinHWArchitecture;
+    char MinOSVersion[255];
+};
+
+struct NVSDK_NGX_Handle {
+    unsigned int Id;
+};
+
+struct NVSDK_NGX_Parameter;
+
+// EvaluateFeature's optional progress callback (not called by this plugin)
+typedef void (OFG_NGX_MSABI* PFN_NVSDK_NGX_ProgressCallback)(float progress, bool& should_cancel);
+
+// the parameter block's table: MSVC lays out the overloaded Set / Get members in this order
+struct NVSDK_NGX_ParameterVtbl {
+    void (OFG_NGX_MSABI* SetVoidPointer)(NVSDK_NGX_Parameter*, const char*, void*);
+    void (OFG_NGX_MSABI* SetD3d12Resource)(NVSDK_NGX_Parameter*, const char*, ID3D12Resource*);
+    void (OFG_NGX_MSABI* SetD3d11Resource)(NVSDK_NGX_Parameter*, const char*, ID3D11Resource*);
+    void (OFG_NGX_MSABI* SetI)(NVSDK_NGX_Parameter*, const char*, int);
+    void (OFG_NGX_MSABI* SetUI)(NVSDK_NGX_Parameter*, const char*, unsigned int);
+    void (OFG_NGX_MSABI* SetD)(NVSDK_NGX_Parameter*, const char*, double);
+    void (OFG_NGX_MSABI* SetF)(NVSDK_NGX_Parameter*, const char*, float);
+    void (OFG_NGX_MSABI* SetULL)(NVSDK_NGX_Parameter*, const char*, unsigned long long);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetVoidPointer)(const NVSDK_NGX_Parameter*, const char*, void**);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetD3d12Resource)(const NVSDK_NGX_Parameter*, const char*, ID3D12Resource**);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetD3d11Resource)(const NVSDK_NGX_Parameter*, const char*, ID3D11Resource**);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetI)(const NVSDK_NGX_Parameter*, const char*, int*);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetUI)(const NVSDK_NGX_Parameter*, const char*, unsigned int*);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetD)(const NVSDK_NGX_Parameter*, const char*, double*);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetF)(const NVSDK_NGX_Parameter*, const char*, float*);
+    NVSDK_NGX_Result (OFG_NGX_MSABI* GetULL)(const NVSDK_NGX_Parameter*, const char*, unsigned long long*);
+    void (OFG_NGX_MSABI* Reset)(NVSDK_NGX_Parameter*);
+};
+
+struct NVSDK_NGX_Parameter {
+    const NVSDK_NGX_ParameterVtbl* vtbl;
+
+    void Set(const char* n, void* v) { vtbl->SetVoidPointer(this, n, v); }
+    void Set(const char* n, ID3D12Resource* v) { vtbl->SetD3d12Resource(this, n, v); }
+    void Set(const char* n, ID3D11Resource* v) { vtbl->SetD3d11Resource(this, n, v); }
+    void Set(const char* n, int v) { vtbl->SetI(this, n, v); }
+    void Set(const char* n, unsigned int v) { vtbl->SetUI(this, n, v); }
+    void Set(const char* n, double v) { vtbl->SetD(this, n, v); }
+    void Set(const char* n, float v) { vtbl->SetF(this, n, v); }
+    void Set(const char* n, unsigned long long v) { vtbl->SetULL(this, n, v); }
+
+    NVSDK_NGX_Result Get(const char* n, void** v) const { return vtbl->GetVoidPointer(this, n, v); }
+    NVSDK_NGX_Result Get(const char* n, ID3D12Resource** v) const { return vtbl->GetD3d12Resource(this, n, v); }
+    NVSDK_NGX_Result Get(const char* n, ID3D11Resource** v) const { return vtbl->GetD3d11Resource(this, n, v); }
+    NVSDK_NGX_Result Get(const char* n, int* v) const { return vtbl->GetI(this, n, v); }
+    NVSDK_NGX_Result Get(const char* n, unsigned int* v) const { return vtbl->GetUI(this, n, v); }
+    NVSDK_NGX_Result Get(const char* n, double* v) const { return vtbl->GetD(this, n, v); }
+    NVSDK_NGX_Result Get(const char* n, float* v) const { return vtbl->GetF(this, n, v); }
+    NVSDK_NGX_Result Get(const char* n, unsigned long long* v) const { return vtbl->GetULL(this, n, v); }
+
+    void Reset() { vtbl->Reset(this); }
+};
+static_assert(sizeof(NVSDK_NGX_Parameter) == sizeof(void*), "the parameter block is a table pointer");
+static_assert(sizeof(NVSDK_NGX_ParameterVtbl) == 17 * sizeof(void*), "eight setters, eight getters, Reset");
+
+// Reading helpers: false when absent (the value is left as it was).
+namespace ofg_ngx {
+
+inline bool get_uint(const NVSDK_NGX_Parameter* p, const char* key, unsigned int& v) {
+    unsigned int x = 0;
+    if (p->Get(key, &x) != NVSDK_NGX_Result_Success) {
+        int i = 0;   // some games set sizes as int
+        if (p->Get(key, &i) != NVSDK_NGX_Result_Success) return false;
+        x = unsigned(i);
+    }
+    v = x;
+    return true;
+}
+
+inline bool get_int(const NVSDK_NGX_Parameter* p, const char* key, int& v) {
+    int x = 0;
+    if (p->Get(key, &x) != NVSDK_NGX_Result_Success) {
+        unsigned int u = 0;
+        if (p->Get(key, &u) != NVSDK_NGX_Result_Success) return false;
+        x = int(u);
+    }
+    v = x;
+    return true;
+}
+
+inline bool get_float(const NVSDK_NGX_Parameter* p, const char* key, float& v) {
+    float x = 0;
+    if (p->Get(key, &x) != NVSDK_NGX_Result_Success) return false;
+    v = x;
+    return true;
+}
+
+// void* or ID3D12Resource*, whichever the game set
+inline ID3D12Resource* get_d3d12(const NVSDK_NGX_Parameter* p, const char* key) {
+    void* v = nullptr;
+    if (p->Get(key, &v) == NVSDK_NGX_Result_Success && v) return static_cast<ID3D12Resource*>(v);
+    ID3D12Resource* r = nullptr;
+    if (p->Get(key, &r) == NVSDK_NGX_Result_Success) return r;
+    return nullptr;
+}
+
+}  // namespace ofg_ngx

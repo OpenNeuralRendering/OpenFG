@@ -12,12 +12,13 @@ layout(push_constant, scalar) uniform P {
     int W, H;
     float offx, offy, dyn_div, nb_div, dscale;
     int inverted;
+    float rW, rH;   // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
 } p;
 
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= p.W || y >= p.H) return;
-    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    vec2 uv = pixel_uv_r(x, y, p.W, p.H, p.rW, p.rH);
     vec3 dd = decode_depth(UBuf(p.dep).v[y * p.W + x], vec2(p.offx, p.offy));
     float d = dd.x;
     float lin = lin_depth(d, p.dscale, p.inverted);

@@ -6,6 +6,8 @@
 // low0 / low1 full-size sub-rectangles at (0, 0). Out: generated frame (H, W, 4), qun8, alpha 1.
 #define LDV_FAST
 #include "fg_common.glsl"
+#include "hdr.glsl"
+#include "out_store.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
     uint64_t c0, c1, mvp, mvc, wts, low0, low1, o;
@@ -13,7 +15,9 @@ layout(push_constant, scalar) uniform P {
     float t, invW, invH;
     int refine;     // bit 0: refine; bit 1: f32 out without qun8 (10-bit / HDR outputs)
     uint64_t dbg;   // optional: 16 floats per pixel (aw4, bw4, aw, bw refined, weights)
-    uint64_t o8;    // != 0: the frame as RGBA8 (k of qun8 = k / 255) here instead of f32 in o
+    // != 0: the frame here instead of f32 in o, in the output texture's format ofmt with rows opitch bytes apart
+    // (opitch 0: RGBA8 rows of W words, k of qun8 = k / 255); refine bit 1: through store_wide (out_store.glsl)
+    uint64_t o8;
     int stc;        // c0, c1, low0, low1: 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
     // optional (hmv != 0, off by default): where the game's full-size MVs warp f-1 and f onto the same colour (mean
     // |difference| < hthr, both inside, no UI) the output is that warp blended by t instead of the DLSS-FG blend
@@ -38,6 +42,9 @@ layout(push_constant, scalar) uniform P {
     // show it twice, a few pixels apart, and the weights there pull the unmoved frames back in (docs/REFLEXO.md)
     float cgate;
     float cpick;
+    uint opitch;
+    int ofmt, oxfer;   // F_* of out_store.glsl; xfer and HDR paper white of store_wide
+    float opw;
 } p;
 
 int mv_index(float u, int W) {
@@ -240,7 +247,13 @@ void main() {
             o.rgb = vec3(sat(r.x), sat(r.y), sat(r.z));
         }
     }
-    if (p.o8 != 0ul) { AT(UBuf, p.o8, y * p.W + x, 2) = unorm8_pack(o); return; }
+    if (p.o8 != 0ul) {
+        if ((p.refine & 2) != 0) { store_wide(p.o8, p.opitch, x, y, p.ofmt, p.oxfer, p.opw, vec3(sat(o.x), sat(o.y), sat(o.z))); return; }
+        uint w = unorm8_pack(o);   // alpha 255
+        if (p.ofmt == F_BGRA8) w = (w & 0xFF00FF00u) | ((w >> 16) & 255u) | ((w & 255u) << 16);
+        AT(UBuf, p.o8, p.opitch == 0u ? uint(y * p.W + x) : uint(y) * (p.opitch >> 2) + uint(x), 2) = w;
+        return;
+    }
     if ((p.refine & 2) != 0) { AT(V4Buf, p.o, y * p.W + x, 4) = vec4(sat(o.x), sat(o.y), sat(o.z), 1.0); return; }
     AT(V4Buf, p.o, y * p.W + x, 4) = vec4(qun8f(o.x), qun8f(o.y), qun8f(o.z), 1.0);
 }

@@ -8,8 +8,10 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
     uint64_t depth, mv, omv, odep;
     int W, H, dW, dH;
-    float dinvx, dinvy, minvx, minvy, mscx, mscy, dscale;
+    float dinvx, dinvy, minvx, minvy, mscx, mscy, dscale;   // dinvx / dinvy: f32(1 / dW), f32(1 / dH) from the host
     int inverted;
+    int dc, mc;   // depth / MV codes: 0 = the ingest's f32 copy (1 / 2 channels), < 0 = R32F / RG16F as copied (fg_common ld8)
+    float rW, rH;   // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
 } p;
 
 const float BIAS = -1.1920929e-07;
@@ -43,10 +45,11 @@ bool lin_lt(float a, float b) {
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= p.W || y >= p.H) return;
-    vec2 uv = pixel_uv(x, y, p.W, p.H);
+    vec2 uv = pixel_uv_r(x, y, p.W, p.H, p.rW, p.rH);
     float fW = float(p.dW), fH = float(p.dH);
-    float du = frcp(fW), dv = frcp(fH);
-    Img dep = Img(p.depth, p.dW, p.dH, 1);
+    // f32(1 / n) from the host is the IEEE f32 reciprocal for every n <= 16384 (checked); frcp per thread otherwise
+    float du = p.dW <= 16384 ? p.dinvx : frcp(fW), dv = p.dH <= 16384 ? p.dinvy : frcp(fH);
+    Img dep = Img(p.depth, p.dW, p.dH, p.dc != 0 ? p.dc : 1);
     precise float um = uv.x - du, up = uv.x + du, vm = uv.y - dv, vp = uv.y + dv;
     float xs0 = rect_b(um, 0.0, fW, p.dinvx), xs1 = rect_b(uv.x, 0.0, fW, p.dinvx), xs2 = rect_b(up, 0.0, fW, p.dinvx);
     float ys0 = rect_b(vm, 0.0, fH, p.dinvy), ys1 = rect_b(uv.y, 0.0, fH, p.dinvy), ys2 = rect_b(vp, 0.0, fH, p.dinvy);
@@ -79,7 +82,7 @@ void main() {
 
     precise float uo = uv.x + ox, vo = uv.y + oy;
     float cu = rect_b(uo, 0.0, fW, p.minvx), cv = rect_b(vo, 0.0, fH, p.minvy);
-    vec4 m = sample_fast(Img(p.mv, p.dW, p.dH, 2), cu, cv, 1);
+    vec4 m = sample_fast(Img(p.mv, p.dW, p.dH, p.mc != 0 ? p.mc : 2), cu, cv, 1);
     precise float mx = m.x * p.mscx, my = m.y * p.mscy;
     FBuf(p.omv).v[2 * (y * p.W + x)] = mx;
     FBuf(p.omv).v[2 * (y * p.W + x) + 1] = my;

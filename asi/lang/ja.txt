@@ -1,0 +1,168 @@
+# OpenFG: the menu's texts in 日本語. Copy it into openfg-amd\lang in the game's folder and set
+# [Plugin.openfg-amd] Language=ja in OptiScaler.ini (or pick it in the menu).
+#
+# The letters: msgid "@font" names a font file beside this file (fonts\NotoSansCJKsc-Regular.ttf of the
+# OpenFG language pack, SIL Open Font License 1.1); without it the Windows CJK fonts are used, and if
+# OptiScaler has no CJK TTFFontPath configured, the tab falls back to English until configured and restarted.
+
+msgid "@language"
+msgstr "日本語"
+
+msgid "@font"
+msgstr "fonts/NotoSansCJKsc-Regular.ttf"
+
+msgid "Status"
+msgstr "状態"
+
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "OptiScaler Plugin API v3（RegisterProvider）が利用できません。OptiScaler v0.10 nightly に更新してください。"
+
+msgid "OpenFG provider registration was disabled at startup ([Plugin.openfg-amd] Enabled = false). Enable it below and restart the game."
+msgstr "起動時に OpenFG プロバイダー登録が無効でした（[Plugin.openfg-amd] Enabled = false）。下で有効化してゲームを再起動してください。"
+
+msgid "OpenFG could not register as an OptiScaler DLSS-G provider. Check openfg-amd.log."
+msgstr "OpenFG を OptiScaler DLSS-G プロバイダーとして登録できませんでした。openfg-amd.log を確認してください。"
+
+msgid "Idle: waiting for the game to create a DLSS Frame Generation feature."
+msgstr "待機中：ゲーム側で DLSS フレーム生成が有効になるのを待っています。"
+
+msgid "Note: %s"
+msgstr "補足：%s"
+
+msgid "Building pipelines (%ux%u, Preset %s)..."
+msgstr "パイプライン構築中（%ux%u、プリセット %s）..."
+
+msgid "Active: %uX  |  %ux%u%s  |  Preset %s"
+msgstr "動作中：%uX  |  %ux%u%s  |  プリセット %s"
+
+msgid "GPU: %s"
+msgstr "GPU：%s"
+
+msgid "GPU time: real %.2f ms / generated %.2f ms  |  Evals: %llu"
+msgstr "GPU 時間：実フレーム %.2f ms / 生成フレーム %.2f ms  |  フレーム数：%llu"
+
+msgid "Failed: %s"
+msgstr "失敗：%s"
+
+msgid "Weights: %s"
+msgstr "モデル重み：%s"
+
+msgid "Frame Generation Settings"
+msgstr "フレーム生成設定"
+
+msgid "Enable OpenFG (Frame Generation)"
+msgstr "OpenFG（フレーム生成）を有効化"
+
+msgid "Registers OpenFG as an OptiScaler Frame Generation provider (restart required when toggling). Select FGNvngxReplacement=OpenFG in [FrameGen]."
+msgstr "OpenFG を OptiScaler のフレーム生成プロバイダーとして登録します（切替時は再起動が必要）。[FrameGen] で FGNvngxReplacement=OpenFG を選択してください。"
+
+msgid "C (FG Lite, fastest)"
+msgstr "C（FG Lite、最速）"
+
+msgid "A (Quality, ~4x GPU cost)"
+msgstr "A（高品質、GPU 負荷約 4 倍）"
+
+msgid "Preset"
+msgstr "プリセット"
+
+msgid "Selects the frame generation network preset. Preset C (FG Lite) is recommended for most games; Preset A uses ~4x GPU time for higher quality."
+msgstr "フレーム生成ネットワークのプリセットを選択します。通常は Preset C（FG Lite）を推奨します。Preset A は高品質ですが GPU 時間が約 4 倍かかります。"
+
+msgid "Up to 2X (1 generated)"
+msgstr "最大 2X（生成 1 フレーム）"
+
+msgid "Up to 3X (2 generated)"
+msgstr "最大 3X（生成 2 フレーム）"
+
+msgid "Max Frame Generation"
+msgstr "最大フレーム生成倍率"
+
+msgid "Caps reported DLSS-G multi-frame generation up to 3X (2 generated frames). Re-toggle Frame Generation in-game after changing."
+msgstr "ゲームに通知する DLSS-G マルチフレーム生成の上限を最大 3X（2 生成フレーム）に制限します。変更後はゲーム内でフレーム生成を入れ直してください。"
+
+msgid "Sharp Warp (experimental)"
+msgstr "シャープワープ（実験的）"
+
+msgid "Sharper at high base frame rates; may trail in fast motion at low base FPS."
+msgstr "高ベースフレームレート時に映像が鮮明になりますが、低ベース FPS の激しい動きでは残像が出る場合があります。"
+
+msgid "Reflection Guard"
+msgstr "リフレクションガード"
+
+msgid "Prevents double images on reflections without motion vectors (only active with Sharp Warp)."
+msgstr "モーションベクターのない反射部分の二重像を抑えます（シャープワープ有効時のみ動作）。"
+
+msgid "Auto"
+msgstr "自動"
+
+msgid "Off"
+msgstr "オフ"
+
+msgid "On"
+msgstr "オン"
+
+msgid "UI Recompose"
+msgstr "UI 再合成"
+
+msgid "Controls HUDLess/UI recomposition to keep HUD elements crisp on generated frames."
+msgstr "HUDLess/UI の再合成を制御し、生成フレーム上の HUD 表示を鮮明に保ちます。"
+
+msgid "Estimate Camera Matrices"
+msgstr "カメラ行列を推定"
+
+msgid "Estimates camera projection when the game does not supply clip matrices."
+msgstr "ゲームがクリップ行列を提供しない場合にカメラ投影を自動推定します。"
+
+msgid "Cubic Warp"
+msgstr "キュービックワープ"
+
+msgid "Uses bicubic resampling during frame warping for slightly sharper detail."
+msgstr "フレームワープ時にバイキュービック補間を使用し、細部をやや鮮明にします。"
+
+msgid "HDR PQ Working Space"
+msgstr "HDR PQ 作業色空間"
+
+msgid "Uses PQ perceptual working space on HDR10 (RGB10A2) swapchains."
+msgstr "HDR10（RGB10A2）スワップチェーンで PQ 知覚作業色空間を使用します。"
+
+msgid "HDR Paper White (nits)"
+msgstr "HDR ペーパーホワイト（ニット）"
+
+msgid "Reference SDR white level in nits for HDR tone-space conversion (default: 200 nits)."
+msgstr "HDR トーン空間変換の基準となる SDR 白色輝度（ニット、既定値 200）。"
+
+msgid "Wait for Pipeline Build"
+msgstr "パイプライン構築を待機（同期）"
+
+msgid "Builds pipelines synchronously on the first frame instead of asynchronously in the background (avoids initial passthrough frames; may pause briefly on cold cache)."
+msgstr "初回フレームでパイプラインをバックグラウンドではなく同期構築します（初期パススルーを回避できますが、初回キャッシュ未生成時は一時停止します）。"
+
+msgid "Save Settings"
+msgstr "設定を保存"
+
+msgid "Settings saved"
+msgstr "設定を保存しました"
+
+msgid "Language"
+msgstr "言語"
+
+msgid "Auto (Windows language)"
+msgstr "自動（Windows の言語）"
+
+msgid "openfg-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "openfg-amd\\lang\\<name>.txt を読み込みます。ファイル変更時は自動再読込されます。"
+
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "OptiScaler.ini のフォント設定を更新しました。ゲームを再起動すると反映されます。"
+
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "OptiScaler の内蔵フォントは英語のみ対応です。日本語を表示するにはフォントを設定して再起動してください。"
+
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "OptiScaler.ini に日本語フォントを設定"
+
+msgid "No CJK font file found in openfg-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "openfg-amd\\lang\\fonts または C:\\Windows\\Fonts に日本語フォントが見つかりません。"
+
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "OptiScaler.ini に書き込めませんでした。ファイルの権限を確認してください。"

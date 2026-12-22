@@ -8,6 +8,10 @@
 #include <dxgi1_6.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
+#include <cfgmgr32.h>
+#include <initguid.h>
+#include <devpkey.h>
+#pragma comment(lib, "cfgmgr32.lib")
 
 #include "gpu.hpp"
 
@@ -89,6 +93,34 @@ constexpr char kCacheMagic[8] = {'O', 'F', 'G', 'E', 'L', 'F', '1', 0};
 
 }  // namespace
 
+// The adapter's PCI ids from Plug and Play (the display interface whose adapter has this LUID): a GPU spoofer that
+// rewrites D3DKMT's device ids (AmdSpoofing.asi) does not change the device's instance id
+static bool pnp_ids(const uint8_t luid[8], RealAdapterInfo& out) {
+    GUID display = {0x1ca05180, 0xa699, 0x450a, {0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89}};   // GUID_DISPLAY_DEVICE_ARRIVAL
+    ULONG n = 0;
+    if (CM_Get_Device_Interface_List_SizeW(&n, &display, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || n < 2) return false;
+    std::vector<wchar_t> list(n);
+    if (CM_Get_Device_Interface_ListW(&display, nullptr, list.data(), n, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return false;
+    for (const wchar_t* i = list.data(); *i; i += wcslen(i) + 1) {
+        D3DKMT_OPENADAPTERFROMDEVICENAME o{i};
+        if (D3DKMTOpenAdapterFromDeviceName(&o) != 0) continue;
+        D3DKMT_CLOSEADAPTER c{o.hAdapter};
+        D3DKMTCloseAdapter(&c);
+        if (memcmp(&o.AdapterLuid, luid, 8)) continue;
+        wchar_t id[512] = {};
+        DEVPROPTYPE t;
+        ULONG size = sizeof id - sizeof(wchar_t);
+        unsigned v = 0, d = 0, r = 0;
+        if (CM_Get_Device_Interface_PropertyW(i, &DEVPKEY_Device_InstanceId, &t, reinterpret_cast<PBYTE>(id), &size, 0) != CR_SUCCESS ||
+            swscanf(id, L"PCI\\VEN_%x&DEV_%x", &v, &d) != 2)
+            return false;
+        if (const wchar_t* rev = wcsstr(id, L"&REV_")) swscanf(rev, L"&REV_%x", &r);
+        out.ok = true, out.vendor_id = v, out.device_id = d, out.rev_id = r;
+        return true;
+    }
+    return false;
+}
+
 RealAdapterInfo query_real_adapter_info(const uint8_t luid[8]) {
     RealAdapterInfo out;
     D3DKMT_OPENADAPTERFROMLUID open{};
@@ -115,6 +147,7 @@ RealAdapterInfo query_real_adapter_info(const uint8_t luid[8]) {
     }
     D3DKMT_CLOSEADAPTER close{open.hAdapter};
     D3DKMTCloseAdapter(&close);
+    pnp_ids(luid, out);
     return out;
 }
 
@@ -213,7 +246,7 @@ static void root_constants(const void* push, uint32_t size, uint32_t* rc) {
 }
 
 D3dGpu::~D3dGpu() {
-    if (q_ && fence_) wait_own();
+    if (q_ && fence_ && (stuck_ || !wait_own())) return;   // our queue still holds work: everything it may read stays
     for (auto& g : grave_) g.second->Release();
     release(qrb_), release(qh_), release(fence_), release(own_), release(ca_), release(q_), release(rs_);
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
@@ -309,15 +342,17 @@ VkCompiler* D3dGpu::compiler() {
     return compiler_.get();
 }
 
-void D3dGpu::wait_own() {
-    if (fence_->GetCompletedValue() >= fv_) return;
+bool D3dGpu::wait_own() {
+    if (fence_->GetCompletedValue() >= fv_) return true;
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     fence_->SetEventOnCompletion(fv_, ev);
     WaitForSingleObject(ev, 20000);
     CloseHandle(ev);
+    return fence_->GetCompletedValue() >= fv_;
 }
 
 void D3dGpu::begin_own() {
+    if (stuck_) throw std::runtime_error("our own D3D12 queue did not finish its last list");
     std::unique_lock<std::mutex> l(own_m_);
     check(ca_->Reset(), "CommandAllocator::Reset");
     check(own_->Reset(ca_, nullptr), "CommandList::Reset");
@@ -332,11 +367,13 @@ void D3dGpu::submit_own() {
         ID3D12CommandList* l = own_;
         q_->ExecuteCommandLists(1, &l);
         hr = q_->Signal(fence_, ++fv_);
-        if (SUCCEEDED(hr)) wait_own();
+        if (SUCCEEDED(hr)) stuck_ = !wait_own();
     }
     own_m_.unlock();
     check(hr, "own list");
     check(dev_->GetDeviceRemovedReason(), "the D3D12 device was removed");
+    // the allocator and whatever the list reads are still the GPU's: no Reset, no Release from here on
+    if (stuck_) throw std::runtime_error("our own D3D12 queue did not finish a list in 20 s");
 }
 
 void D3dGpu::bury(IUnknown* u) {
@@ -406,7 +443,7 @@ void D3dGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t of
         own_->ResourceBarrier(1, &t);
         submit_own();
     } catch (...) {
-        up->Release();
+        if (!stuck_) up->Release();
         throw;
     }
     up->Release();
@@ -424,7 +461,7 @@ void D3dGpu::download(const Buffer& b, void* dst, uint64_t size, uint64_t off) {
         own_->ResourceBarrier(1, &t);
         submit_own();
     } catch (...) {
-        rb->Release();
+        if (!stuck_) rb->Release();
         throw;
     }
     void* p = nullptr;
@@ -533,25 +570,31 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
     return load_elf(spv_path, subgroup, false);
 }
 
+// Only a PSO the driver refuses is an answer; a list that does not finish or a removed device is thrown (the readback was
+// never written, and nothing more of ours should run).
 bool D3dGpu::desc_works(const std::string& fill32_spv) {
-    Kernel k;
-    Buffer b;
-    bool ok = false;
     try {
-        k = load_elf(fill32_spv, 0, true);
-        b = create(256);
-        const struct { uint64_t buf; uint32_t n, v; } p{b.addr, 64, 0x0fc0ffeeu};
-        begin_own();
-        dispatch(k, &p, sizeof p, 1);
-        submit_own();
-        uint32_t v[64] = {};
-        download(b, v, sizeof v);
-        ok = std::all_of(v, v + 64, [](uint32_t x) { return x == 0x0fc0ffeeu; });
+        Kernel k = load_elf(fill32_spv, 0, true);
+        destroy(k);
     } catch (const std::exception&) {
+        return false;
     }
-    if (k.pso) destroy(k);
-    if (b.res) destroy(b);
-    return ok;
+    if (fill_check(fill32_spv, true)) return true;
+    if (!fill_check(fill32_spv, false)) throw std::runtime_error("pipeline checks failed: wrong output with and without root signature");   // no ELF path that works
+    return false;
+}
+
+bool D3dGpu::fill_check(const std::string& fill32_spv, bool desc) {
+    Kernel k = load_elf(fill32_spv, 0, desc);
+    Buffer b = create(256);
+    const struct { uint64_t buf; uint32_t n, v; } p{b.addr, 64, 0x0fc0ffeeu};
+    begin_own();
+    dispatch(k, &p, sizeof p, 1);
+    submit_own();
+    uint32_t v[64] = {};
+    download(b, v, sizeof v);
+    destroy(k), destroy(b);
+    return std::all_of(v, v + 64, [](uint32_t x) { return x == 0x0fc0ffeeu; });
 }
 
 Kernel D3dGpu::load_elf(const std::string& spv_path, uint32_t subgroup, bool desc) {

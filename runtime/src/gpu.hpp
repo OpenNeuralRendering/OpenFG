@@ -24,6 +24,12 @@ struct IUnknown;
 
 namespace ofg {
 
+// ExitProcess state for a host that links the runtime in and has its own DllMain (openfg-amd.asi)
+void set_process_exiting();
+bool is_process_exiting();
+// Accepted for openfg-amd.asi's Shutdown: OfgDestroy already frees a context 2 s later, nothing is waited on here
+void drain_retired_contexts(uint32_t timeout_ms);
+
 struct VkInst;   // vkinst.hpp
 
 struct Buffer {
@@ -47,7 +53,7 @@ struct Img {
     uint32_t bpp = 4;
 };
 
-// The adapter as the kernel driver reports it (D3DKMT, by LUID), not what a DXGI / Vulkan vendor spoof shows
+// The adapter as the kernel driver and Plug and Play report it (by LUID), not what a DXGI / Vulkan / D3DKMT vendor spoof shows
 struct RealAdapterInfo {
     bool ok = false;
     uint32_t vendor_id = 0, device_id = 0, rev_id = 0;
@@ -156,8 +162,9 @@ private:
     std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);
     Kernel load_elf(const std::string& spv_path, uint32_t subgroup, bool desc);
     bool desc_works(const std::string& fill32_spv);
+    bool fill_check(const std::string& fill32_spv, bool desc);
     VkCompiler* compiler();
-    void wait_own();
+    bool wait_own();   // false: the own list did not finish in 20 s
     void bury(IUnknown* u);
 
     ID3D12Device* dev_ = nullptr;
@@ -172,6 +179,7 @@ private:
     ID3D12GraphicsCommandList* own_ = nullptr;
     ID3D12Fence* fence_ = nullptr;
     uint64_t fv_ = 0;
+    bool stuck_ = false;   // a list of ours did not finish: no more own work
     ID3D12QueryHeap* qh_ = nullptr;
     ID3D12Resource* qrb_ = nullptr;
     ID3D12GraphicsCommandList* cl_ = nullptr;

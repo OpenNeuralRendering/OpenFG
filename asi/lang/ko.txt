@@ -1,0 +1,168 @@
+# OpenFG: the menu's texts in 한국어. Copy it into openfg-amd\lang in the game's folder and set
+# [Plugin.openfg-amd] Language=ko in OptiScaler.ini (or pick it in the menu).
+#
+# The letters: msgid "@font" names a font file beside this file (fonts\NotoSansCJKsc-Regular.ttf of the
+# OpenFG language pack, SIL Open Font License 1.1); without it the Windows CJK fonts are used, and if
+# OptiScaler has no CJK TTFFontPath configured, the tab falls back to English until configured and restarted.
+
+msgid "@language"
+msgstr "한국어"
+
+msgid "@font"
+msgstr "fonts/NotoSansCJKsc-Regular.ttf"
+
+msgid "Status"
+msgstr "상태"
+
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "OptiScaler Plugin API v3(RegisterProvider)를 사용할 수 없습니다. OptiScaler v0.10 nightly로 업데이트하세요."
+
+msgid "OpenFG provider registration was disabled at startup ([Plugin.openfg-amd] Enabled = false). Enable it below and restart the game."
+msgstr "시작 시 OpenFG 공급자 등록이 비활성화되었습니다([Plugin.openfg-amd] Enabled = false). 아래에서 활성화한 뒤 게임을 재시작하세요."
+
+msgid "OpenFG could not register as an OptiScaler DLSS-G provider. Check openfg-amd.log."
+msgstr "OpenFG를 OptiScaler DLSS-G 공급자로 등록하지 못했습니다. openfg-amd.log를 확인하세요."
+
+msgid "Idle: waiting for the game to create a DLSS Frame Generation feature."
+msgstr "대기 중: 게임에서 DLSS 프레임 생성이 활성화되기를 기다리는 중입니다."
+
+msgid "Note: %s"
+msgstr "참고: %s"
+
+msgid "Building pipelines (%ux%u, Preset %s)..."
+msgstr "파이프라인 빌드 중 (%ux%u, 프리셋 %s)..."
+
+msgid "Active: %uX  |  %ux%u%s  |  Preset %s"
+msgstr "활성: %uX  |  %ux%u%s  |  프리셋 %s"
+
+msgid "GPU: %s"
+msgstr "GPU: %s"
+
+msgid "GPU time: real %.2f ms / generated %.2f ms  |  Evals: %llu"
+msgstr "GPU 시간: 실제 %.2f ms / 생성 %.2f ms  |  프레임: %llu"
+
+msgid "Failed: %s"
+msgstr "실패: %s"
+
+msgid "Weights: %s"
+msgstr "모델 가중치: %s"
+
+msgid "Frame Generation Settings"
+msgstr "프레임 생성 설정"
+
+msgid "Enable OpenFG (Frame Generation)"
+msgstr "OpenFG 활성화 (프레임 생성)"
+
+msgid "Registers OpenFG as an OptiScaler Frame Generation provider (restart required when toggling). Select FGNvngxReplacement=OpenFG in [FrameGen]."
+msgstr "OpenFG를 OptiScaler 프레임 생성 공급자로 등록합니다(전환 시 재시작 필요). [FrameGen]에서 FGNvngxReplacement=OpenFG를 선택하세요."
+
+msgid "C (FG Lite, fastest)"
+msgstr "C (FG Lite, 최고 속도)"
+
+msgid "A (Quality, ~4x GPU cost)"
+msgstr "A (품질, GPU 부하 약 4배)"
+
+msgid "Preset"
+msgstr "프리셋"
+
+msgid "Selects the frame generation network preset. Preset C (FG Lite) is recommended for most games; Preset A uses ~4x GPU time for higher quality."
+msgstr "프레임 생성 신경망 프리셋을 선택합니다. 대부분의 게임에는 Preset C(FG Lite)를 권장하며, Preset A는 약 4배의 GPU 시간으로 더 높은 품질을 제공합니다."
+
+msgid "Up to 2X (1 generated)"
+msgstr "최대 2X (생성 1프레임)"
+
+msgid "Up to 3X (2 generated)"
+msgstr "최대 3X (생성 2프레임)"
+
+msgid "Max Frame Generation"
+msgstr "최대 프레임 생성 배율"
+
+msgid "Caps reported DLSS-G multi-frame generation up to 3X (2 generated frames). Re-toggle Frame Generation in-game after changing."
+msgstr "게임에 보고되는 DLSS-G 다중 프레임 생성 상한을 최대 3X(생성 2프레임)로 제한합니다. 변경 후 게임 내에서 프레임 생성을 다시 켜세요."
+
+msgid "Sharp Warp (experimental)"
+msgstr "샤프 워프 (실험적)"
+
+msgid "Sharper at high base frame rates; may trail in fast motion at low base FPS."
+msgstr "높은 기본 프레임률에서 더 선명하지만, 낮은 기본 FPS의 빠른 움직임에서는 잔상이 생길 수 있습니다."
+
+msgid "Reflection Guard"
+msgstr "반사 보호"
+
+msgid "Prevents double images on reflections without motion vectors (only active with Sharp Warp)."
+msgstr "모션 벡터가 없는 반사 영역의 이중 잔상을 방지합니다(샤프 워프 활성화 시에만 동작)."
+
+msgid "Auto"
+msgstr "자동"
+
+msgid "Off"
+msgstr "끄기"
+
+msgid "On"
+msgstr "켜기"
+
+msgid "UI Recompose"
+msgstr "UI 재합성"
+
+msgid "Controls HUDLess/UI recomposition to keep HUD elements crisp on generated frames."
+msgstr "HUDLess/UI 재합성을 제어하여 생성된 프레임에서도 HUD 요소가 선명하게 유지되도록 합니다."
+
+msgid "Estimate Camera Matrices"
+msgstr "카메라 행렬 추정"
+
+msgid "Estimates camera projection when the game does not supply clip matrices."
+msgstr "게임이 클립 행렬을 제공하지 않을 때 카메라 투영을 자동으로 추정합니다."
+
+msgid "Cubic Warp"
+msgstr "큐빅 워프"
+
+msgid "Uses bicubic resampling during frame warping for slightly sharper detail."
+msgstr "프레임 워핑 중 바이큐빅 리샘플링을 사용하여 디테일을 약간 더 선명하게 유지합니다."
+
+msgid "HDR PQ Working Space"
+msgstr "HDR PQ 작업 공간"
+
+msgid "Uses PQ perceptual working space on HDR10 (RGB10A2) swapchains."
+msgstr "HDR10(RGB10A2) 스왑체인에서 PQ 지각 작업 색공간을 사용합니다."
+
+msgid "HDR Paper White (nits)"
+msgstr "HDR 페이퍼 화이트 (니트)"
+
+msgid "Reference SDR white level in nits for HDR tone-space conversion (default: 200 nits)."
+msgstr "HDR 톤 공간 변환에 사용하는 기준 SDR 백색 밝기(니트, 기본값 200)."
+
+msgid "Wait for Pipeline Build"
+msgstr "파이프라인 빌드 대기 (동기)"
+
+msgid "Builds pipelines synchronously on the first frame instead of asynchronously in the background (avoids initial passthrough frames; may pause briefly on cold cache)."
+msgstr "첫 프레임에서 백그라운드 대신 동기식으로 파이프라인을 빌드합니다(초기 패스스루 프레임을 방지하지만 콜드 캐시에서 잠시 멈출 수 있습니다)."
+
+msgid "Save Settings"
+msgstr "설정 저장"
+
+msgid "Settings saved"
+msgstr "설정이 저장되었습니다"
+
+msgid "Language"
+msgstr "언어"
+
+msgid "Auto (Windows language)"
+msgstr "자동 (Windows 언어)"
+
+msgid "openfg-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "openfg-amd\\lang\\<name>.txt 파일을 읽으며, 변경 시 자동으로 다시 로드됩니다."
+
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "OptiScaler.ini 글꼴 설정이 업데이트되었습니다. 게임을 재시작하면 적용됩니다."
+
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "OptiScaler 기본 글꼴은 영문만 지원합니다. 한국어를 표시하려면 글꼴을 설정한 뒤 게임을 재시작하세요."
+
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "OptiScaler.ini에 한글 글꼴 설정"
+
+msgid "No CJK font file found in openfg-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "openfg-amd\\lang\\fonts 또는 C:\\Windows\\Fonts에서 한글 글꼴 파일을 찾을 수 없습니다."
+
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "OptiScaler.ini에 쓸 수 없습니다. 파일 권한을 확인하세요."

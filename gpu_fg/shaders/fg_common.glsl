@@ -201,6 +201,8 @@ float uv1(int x, int W, float rW) {
     return sat(pfma(r, rW, q0));
 }
 vec2 pixel_uv(int x, int y, int W, int H, float rW, float rH) { return vec2(uv1(x, W, rW), uv1(y, H, rH)); }
+// the same with rW = 0 standing for "not given" (by division then)
+vec2 pixel_uv_r(int x, int y, int W, int H, float rW, float rH) { return rW != 0.0 ? pixel_uv(x, y, W, H, rW, rH) : pixel_uv(x, y, W, H); }
 
 float luma3(vec3 c) {
     precise float t = c.g * 0.587;
@@ -331,7 +333,8 @@ void coord8(float u, int W, out int x0, out float a) {
 }
 // c < 0: packed (runtime): -c = stride in texels * 8 + kind. Kind 1 / 2: an 8-bit RGBA / BGRA texture as copied,
 // decoded as the runtime's ingest does (k / 255 by IEEE division), so the same values as its f32 copy. Kind 3: f16
-// RGBA (state that only ever holds f16 values: the same values as f32).
+// RGBA (state that only ever holds f16 values: the same values as f32). Kind 4 / 5: an R32F / RG16F texture as copied
+// (depth, MVs), (x, 0, 0, 1) / (x, y, 0, 1) as the ingest's 1- / 2-channel f32 copy reads.
 vec4 ld8(Img t, int x, int y) {
     uint i = uint(y) * (uint(-t.c) >> 3) + uint(x);
     if (((-t.c) & 7) == 3) {
@@ -339,6 +342,8 @@ vec4 ld8(Img t, int x, int y) {
         return vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
     }
     uint w = AT(UBuf, t.a, i, 2);
+    if (((-t.c) & 7) == 4) return vec4(uintBitsToFloat(w), 0.0, 0.0, 1.0);
+    if (((-t.c) & 7) == 5) return vec4(unpackHalf2x16(w), 0.0, 1.0);
     vec4 v = vec4(div255(w & 255u), div255((w >> 8) & 255u), div255((w >> 16) & 255u), div255(w >> 24));
     return ((-t.c) & 7) == 2 ? v.zyxw : v;
 }

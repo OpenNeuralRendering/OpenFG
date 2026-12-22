@@ -12,6 +12,8 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
     uint64_t c0, c1, aux, mvp, mvc, wts, oa, ob, om, pa, pb, pm;
     int W, H, mW, mH, W2, H2, k;
+    int stc;   // c0 / c1 (state 0xe): 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
+    float rW, rH;   // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
 } p;
 
 int mv_index(float u, int W) {
@@ -64,11 +66,12 @@ void main() {
     vec4 ca = vec4(0), cb = vec4(0);
     bool hole = false;
     if (x < p.W && y < p.H) {
-        vec2 uv = pixel_uv(x, y, p.W, p.H);
+        vec2 uv = pixel_uv_r(x, y, p.W, p.H, p.rW, p.rH);
         float u = uv.x, v = uv.y;
         int ix = mv_index(u, p.mW), iy = mv_index(v, p.mH);
         vec3 P_ = unpack_mv(p.mvp, ix, iy), C_ = unpack_mv(p.mvc, ix, iy);
-        Img c0 = Img(p.c0, p.W, p.H, 4), c1 = Img(p.c1, p.W, p.H, 4), aux = Img(p.aux, p.mW, p.mH, 2);
+        int stc = p.stc != 0 ? p.stc : 4;
+        Img c0 = Img(p.c0, p.W, p.H, stc), c1 = Img(p.c1, p.W, p.H, stc), aux = Img(p.aux, p.mW, p.mH, 2);
         vec4 a0 = ldv(c0, x, y), b0 = ldv(c1, x, y);
         precise float ua = u + C_.x, va = v + C_.y, ub = u + P_.x, vb = v + P_.y;
         vec4 aw = sample_fast(c0, ua, va, 0), bw = sample_fast(c1, ub, vb, 0);

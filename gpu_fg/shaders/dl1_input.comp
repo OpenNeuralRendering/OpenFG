@@ -10,7 +10,12 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
     uint64_t t0, t8, t16, t24, t32, t40, t48, fuv, fpx, t72, T, prod, err;
     int W, H, sx, sy, Wt, Ht, pl, pt;
+    int c0;   // t0 / t8 (state 0x11): 0 = f32 RGBA, < 0 = f16 (fg_common ld8 kind 3)
+    float rW, rH;   // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
 } p;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf16 { uvec4 v[]; };
+shared uint sT[8 * 8 * 48];   // f16 bits of the workgroup's 8x8 tensor positions
 
 float err3(vec4 a, vec4 b) {
     precise float d = abs(a.x - b.x) + abs(a.y - b.y);
@@ -18,21 +23,20 @@ float err3(vec4 a, vec4 b) {
     return sat(fdiv(e, 3.0));
 }
 void main() {
-    int gx = int(gl_GlobalInvocationID.x), gy = int(gl_GlobalInvocationID.y);
-    if (gx >= 2 * p.Wt || gy >= 2 * p.Ht) return;
+    int gx = int(gl_GlobalInvocationID.x), gy = int(gl_GlobalInvocationID.y);   // 2 Wt x 2 Ht, whole workgroups
     int x = gx - 2 * p.pl, y = gy - 2 * p.pt;
     float f[10];
     for (int k = 0; k < 10; ++k) f[k] = 0.0;
     if (x >= 0 && y >= 0 && x < p.W && y < p.H) {
         int W = p.W, H = p.H;
-        vec2 uv = pixel_uv(x, y, W, H);
+        vec2 uv = pixel_uv_r(x, y, W, H, p.rW, p.rH);
         float t72 = sample_fast(Img(p.t72, p.sx, p.sy, 1), uv.x, uv.y, 0).x;   // 0x2c, 0x28, 0x20: motion chain size
         float t24 = sample_fast(Img(p.t24, W, H, 1), uv.x, uv.y, 0).x;
         float t16 = sample_fast(Img(p.t16, W, H, 1), uv.x, uv.y, 0).x;
         precise float pr = (t72 * t24) * t16;
         AT(FBuf, p.prod, y * W + x, 2) = qun8(sat(pr));
-        Img i0 = Img(p.t0, W, H, 4), i8 = Img(p.t8, W, H, 4);
-        vec4 c0 = fetch(i0, x, y), c8 = fetch(i8, x, y);
+        Img i0 = Img(p.t0, W, H, p.c0 != 0 ? p.c0 : 4), i8 = Img(p.t8, W, H, p.c0 != 0 ? p.c0 : 4);
+        vec4 c0 = ldv(i0, x, y), c8 = ldv(i8, x, y);
         vec4 fp = sample_fast(Img(p.fpx, p.sx, p.sy, 2), uv.x, uv.y, 0);
         vec4 fu = sample_fast(Img(p.fuv, p.sx, p.sy, 2), uv.x, uv.y, 0);
         precise float u0 = uv.x + fu.x, v0 = uv.y + fu.y;
@@ -47,9 +51,18 @@ void main() {
         f[0] = t40; f[1] = luma3(c0.rgb); f[2] = e26; f[3] = t32; f[4] = t72;
         f[5] = luma3(c8.rgb); f[6] = e25; f[7] = t16; f[8] = t48; f[9] = 1.0 - t48;
     }
+    // the workgroup's 8x8 tensor positions through shared memory, then out in 16-byte rows (8 positions = 768 bytes
+    // in a row of the tensor; the grid is whole workgroups: 2 Wt, 2 Ht are multiples of 64)
     int sub = (gx & 1) + 2 * (gy & 1);
-    uint base = uint(((gy >> 1) * p.Wt + (gx >> 1)) * 48);
-    for (int k = 0; k < 10; ++k) AT(HBuf, p.T, base + uint(4 * k + sub), 1) = uint16_t(f16_rn_bits(f[k]));
-    if (sub == 0)
-        for (int c = 40; c < 48; ++c) AT(HBuf, p.T, base + uint(c), 1) = uint16_t(0);
+    uint lb = uint(((int(gl_LocalInvocationID.y) >> 1) * 8 + (int(gl_LocalInvocationID.x) >> 1)) * 48 + sub);
+    for (int k = 0; k < 10; ++k) sT[lb + uint(4 * k)] = f16_rn_bits(f[k]);
+    barrier();
+    for (uint q = gl_LocalInvocationIndex; q < 384u; q += 256u) {
+        uint row = q / 48u, off = (q % 48u) * 8u, o = row * 384u + off;
+        uvec4 w = uvec4(0);
+        if (off % 48u < 40u)   // channels 40..47 are zero
+            w = uvec4(sT[o] | (sT[o + 1u] << 16), sT[o + 2u] | (sT[o + 3u] << 16), sT[o + 4u] | (sT[o + 5u] << 16), sT[o + 6u] | (sT[o + 7u] << 16));
+        uint g = ((gl_WorkGroupID.y * 8u + row) * uint(p.Wt) + gl_WorkGroupID.x * 8u) * 48u + off;   // in halves
+        AT(V4Buf16, p.T, g, 1) = w;
+    }
 }

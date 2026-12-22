@@ -1,0 +1,169 @@
+# OpenFG: the menu's texts in 简体中文. Copy it into openfg-amd\lang in the game's folder and set
+# [Plugin.openfg-amd] Language=zh-CN in OptiScaler.ini (or pick it in the menu).
+#
+# The letters: msgid "@font" names a font file beside this file (fonts\NotoSansCJKsc-Regular.ttf of the
+# OpenFG language pack, SIL Open Font License 1.1, fonts\Noto-CJK-LICENSE.txt); without it the Windows
+# CJK fonts (msyh.ttc / simhei.ttf) are used, and if OptiScaler has no CJK TTFFontPath configured,
+# the tab falls back to English until configured and restarted.
+
+msgid "@language"
+msgstr "简体中文"
+
+msgid "@font"
+msgstr "fonts/NotoSansCJKsc-Regular.ttf"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "OptiScaler Plugin API v3 (RegisterProvider) is unavailable. Please update to OptiScaler v0.10 nightly."
+msgstr "当前 OptiScaler 不支持 Plugin API v3（RegisterProvider），请升级到 OptiScaler v0.10 nightly。"
+
+msgid "OpenFG provider registration was disabled at startup ([Plugin.openfg-amd] Enabled = false). Enable it below and restart the game."
+msgstr "启动时已禁用 OpenFG 提供者注册（[Plugin.openfg-amd] Enabled = false）。请在下方开启并重启游戏。"
+
+msgid "OpenFG could not register as an OptiScaler DLSS-G provider. Check openfg-amd.log."
+msgstr "OpenFG 未能注册为 OptiScaler DLSS-G 提供者，请检查 openfg-amd.log。"
+
+msgid "Idle: waiting for the game to create a DLSS Frame Generation feature."
+msgstr "空闲：正在等待游戏创建 DLSS 帧生成特性。"
+
+msgid "Note: %s"
+msgstr "说明：%s"
+
+msgid "Building pipelines (%ux%u, Preset %s)..."
+msgstr "正在构建管线（%ux%u，预设 %s）..."
+
+msgid "Active: %uX  |  %ux%u%s  |  Preset %s"
+msgstr "已激活：%uX  |  %ux%u%s  |  预设 %s"
+
+msgid "GPU: %s"
+msgstr "显卡：%s"
+
+msgid "GPU time: real %.2f ms / generated %.2f ms  |  Evals: %llu"
+msgstr "GPU 耗时：真实帧 %.2f ms / 生成帧 %.2f ms  |  帧数：%llu"
+
+msgid "Failed: %s"
+msgstr "失败：%s"
+
+msgid "Weights: %s"
+msgstr "权重：%s"
+
+msgid "Frame Generation Settings"
+msgstr "帧生成设置"
+
+msgid "Enable OpenFG (Frame Generation)"
+msgstr "启用 OpenFG（帧生成）"
+
+msgid "Registers OpenFG as an OptiScaler Frame Generation provider (restart required when toggling). Select FGNvngxReplacement=OpenFG in [FrameGen]."
+msgstr "将 OpenFG 注册为 OptiScaler 帧生成提供者（切换后需重启游戏）。请在 [FrameGen] 中设置 FGNvngxReplacement=OpenFG。"
+
+msgid "C (FG Lite, fastest)"
+msgstr "C（FG Lite，性能最快）"
+
+msgid "A (Quality, ~4x GPU cost)"
+msgstr "A（高质量，约 4 倍 GPU 开销）"
+
+msgid "Preset"
+msgstr "预设"
+
+msgid "Selects the frame generation network preset. Preset C (FG Lite) is recommended for most games; Preset A uses ~4x GPU time for higher quality."
+msgstr "选择帧生成神经网络预设。绝大多数游戏推荐使用 Preset C（FG Lite）；Preset A 画质更高，但 GPU 耗时约为 4 倍。"
+
+msgid "Up to 2X (1 generated)"
+msgstr "最高 2X（插值 1 帧）"
+
+msgid "Up to 3X (2 generated)"
+msgstr "最高 3X（插值 2 帧）"
+
+msgid "Max Frame Generation"
+msgstr "插值倍帧上限"
+
+msgid "Caps reported DLSS-G multi-frame generation up to 3X (2 generated frames). Re-toggle Frame Generation in-game after changing."
+msgstr "限制向游戏上报的 DLSS-G 多帧生成倍帧上限（最高 3X / 2 个插值帧）。修改后请在游戏内重新开关帧生成。"
+
+msgid "Sharp Warp (experimental)"
+msgstr "锐化扭曲（实验性）"
+
+msgid "Sharper at high base frame rates; may trail in fast motion at low base FPS."
+msgstr "高基础帧率下画面更锐利；低基础帧率快速运动时可能出现轻微拖影。"
+
+msgid "Reflection Guard"
+msgstr "反射保护"
+
+msgid "Prevents double images on reflections without motion vectors (only active with Sharp Warp)."
+msgstr "避免无运动矢量反射区域产生重影（仅在启用锐化扭曲时生效）。"
+
+msgid "Auto"
+msgstr "自动"
+
+msgid "Off"
+msgstr "关闭"
+
+msgid "On"
+msgstr "开启"
+
+msgid "UI Recompose"
+msgstr "HUD/UI 合成"
+
+msgid "Controls HUDLess/UI recomposition to keep HUD elements crisp on generated frames."
+msgstr "控制 HUDLess/UI 重新合成策略，确保生成帧上的游戏界面与文字清晰无畸变。"
+
+msgid "Estimate Camera Matrices"
+msgstr "估算相机矩阵"
+
+msgid "Estimates camera projection when the game does not supply clip matrices."
+msgstr "当游戏未提供裁剪空间矩阵时自动估算相机投影矩阵。"
+
+msgid "Cubic Warp"
+msgstr "双三次扭曲采样"
+
+msgid "Uses bicubic resampling during frame warping for slightly sharper detail."
+msgstr "在帧扭曲重采样阶段使用双三次插值，使细节略更清晰。"
+
+msgid "HDR PQ Working Space"
+msgstr "HDR PQ 工作空间"
+
+msgid "Uses PQ perceptual working space on HDR10 (RGB10A2) swapchains."
+msgstr "在 HDR10（RGB10A2）交换链上使用 PQ 感知色彩工作空间。"
+
+msgid "HDR Paper White (nits)"
+msgstr "HDR 纸白亮度（尼特）"
+
+msgid "Reference SDR white level in nits for HDR tone-space conversion (default: 200 nits)."
+msgstr "HDR 色调空间转换所用的参考 SDR 白色亮度（单位：尼特，默认 200）。"
+
+msgid "Wait for Pipeline Build"
+msgstr "等待管线构建（同步）"
+
+msgid "Builds pipelines synchronously on the first frame instead of asynchronously in the background (avoids initial passthrough frames; may pause briefly on cold cache)."
+msgstr "首帧同步构建管线，而非后台异步编译（可避免启动初期直通帧；冷缓存下会短暂停顿）。"
+
+msgid "Save Settings"
+msgstr "保存设置"
+
+msgid "Settings saved"
+msgstr "设置已保存"
+
+msgid "Language"
+msgstr "语言"
+
+msgid "Auto (Windows language)"
+msgstr "自动（跟随 Windows 语言）"
+
+msgid "openfg-amd\\lang\\<name>.txt; the file reloads when it changes."
+msgstr "读取 openfg-amd\\lang\\<name>.txt；文件修改后会自动重载。"
+
+msgid "Updated OptiScaler.ini ([Menu] TTFFontPath). Restart the game to display non-Latin text."
+msgstr "已更新 OptiScaler.ini 字体设置，重启游戏后生效。"
+
+msgid "OptiScaler's built-in font has Latin glyphs only. Configure [Menu] TTFFontPath in OptiScaler.ini and restart to display this language."
+msgstr "OptiScaler 内置字体仅支持英文。请配置中文字体并重启游戏。"
+
+msgid "Configure CJK Font in OptiScaler.ini"
+msgstr "一键写入中文字体到 OptiScaler.ini"
+
+msgid "No CJK font file found in openfg-amd\\lang\\fonts or C:\\Windows\\Fonts."
+msgstr "未在 openfg-amd\\lang\\fonts 或系统字体目录找到可用的中文字体。"
+
+msgid "Could not write OptiScaler.ini. Check file permissions."
+msgstr "无法写入 OptiScaler.ini，请检查文件权限。"
