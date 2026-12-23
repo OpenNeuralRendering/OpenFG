@@ -93,7 +93,7 @@ struct Net {
         if (!fs::exists(spv)) {
             const char* gl = getenv("OFG_GLSLANG");
             const char* src = getenv("OFG_SHADER_SRC");
-            if (!gl || !src) throw std::runtime_error("missing DL1Net kernel " + spv.string());
+            if (!gl || !src) throw std::runtime_error("missing DL1Net kernel " + text(spv));
             int R, NB, SG, V, U, PL, TR, CH, LD, SP, KP, OR, K1, KS = 1;
             if (const char* xs = strstr(n.c_str(), "_x")) KS = atoi(xs + 2);
             sscanf(n.c_str(), "cf_r%d_n%d_s%d_v%d_u%d_p%d_t%d_c%d_l%d_e%d_k%d_o%d_q%d", &R, &NB, &SG, &V, &U, &PL, &TR, &CH, &LD, &SP, &KP, &OR, &K1);
@@ -108,7 +108,7 @@ struct Net {
             }
             if (system(cmd) != 0) throw std::runtime_error("glslang failed: " + n);
         }
-        return k[n] = gpu.load(spv.string(), 32);
+        return k[n] = gpu.load(spv, 32);
     }
     void launch(const std::string& kn, const void* pc, uint32_t size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
         const Kernel& K = kernel(kn);

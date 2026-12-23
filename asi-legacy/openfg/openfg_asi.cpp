@@ -114,6 +114,7 @@ std::atomic<unsigned> g_opts_gen{0};   // bumped by a panel change; a running fe
 struct BuildOptions {
     uint32_t preset = OFG_PRESET_C;
     bool sharp_warp = false, reflection_guard = false;
+    bool operator==(const BuildOptions&) const = default;
 };
 
 BuildOptions build_options() {
@@ -167,7 +168,7 @@ PfnPopulate o_populate = nullptr;
 std::mutex g_dlssg_m;
 std::wstring g_dlssg;                    // found once
 std::string g_dlssg_shown;               // its name, version and where it was found, for the sidebar
-std::atomic<bool> g_blocked{false};      // OpenFG failed this session: FrameGeneration goes on to OptiScaler
+std::atomic<bool> g_blocked{false};      // OpenFG cannot run here (GPU, driver, weights): FrameGeneration goes on to OptiScaler
 
 std::wstring find_dlssg() {
     std::lock_guard<std::mutex> l(g_dlssg_m);
@@ -199,6 +200,28 @@ bool data_ok() {
     return ok;
 }
 
+// ---- configurations the runtime refused: OptiScaler's frame generation runs until another one comes ----
+
+struct Config {
+    uint32_t w = 0, h = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    bool hdr10 = false;
+    BuildOptions opts;
+    bool operator==(const Config&) const = default;
+};
+std::mutex g_refused_m;
+std::vector<std::pair<Config, std::string>> g_refused;   // with the runtime's reason
+std::atomic<uint64_t> g_handed{0};   // g_opts_gen + 1 of the refusal OptiScaler generates for, 0 = none
+
+std::string refusal(const Config& c) {
+    std::lock_guard<std::mutex> l(g_refused_m);
+    for (const auto& [r, reason] : g_refused)
+        if (r == c) return reason;
+    return {};
+}
+
+std::atomic<bool> g_runs{false};   // a build worked in this session: a refusal is about the configuration
+
 // Whether FrameGeneration is offered and taken (files only; the GPU is checked when the runtime is built)
 bool usable(std::string* why = nullptr) {
     if (!g_cfg.enabled || g_blocked.load()) {
@@ -218,6 +241,9 @@ bool usable(std::string* why = nullptr) {
     if (logged.exchange(2) != 2) log("FrameGeneration offered by OpenFG");
     return true;
 }
+
+// after a refusal the game hears OptiScaler's own answers, until the options change
+bool offered() { return usable() && g_handed != uint64_t(g_opts_gen) + 1; }
 
 // ---- one FrameGeneration feature ----
 
@@ -242,7 +268,7 @@ struct Feature {
     uint32_t real_frames = 0, slot = 0;
     ID3D12Resource* last_bb = nullptr;
     uint32_t last_index = 0;
-    uint32_t refused_in_row = 0;
+    bool fatal = false;          // Failed for good, not for this configuration
     bool gap = false;            // a real frame the runtime did not take: the next one starts without history
     ULONGLONG last_eval = 0;     // tick at the end of the last Evaluate
     uint64_t evals = 0;
@@ -272,6 +298,14 @@ DXGI_FORMAT plain_format(DXGI_FORMAT f) {
 
 const char* preset_name(uint32_t p) { return p == OFG_PRESET_A ? "A" : "C"; }
 
+Config config_of(ID3D12Resource* bb, const ngx::Parameter* p) {
+    const auto d = bb->GetDesc();
+    const DXGI_FORMAT fmt = plain_format(d.Format);
+    unsigned hdr = 0;
+    ngx::get_uint(p, "DLSSG.ColorBuffersHDR", hdr);
+    return {uint32_t(d.Width), d.Height, fmt, fmt == DXGI_FORMAT_R10G10B10A2_UNORM && hdr && !g_cfg.hdr_pq, build_options()};
+}
+
 // sidebar status lines: "Label\tvalue"
 std::string row(const char* label, const std::string& value) { return std::string(label) + "\t" + value + "\n"; }
 
@@ -286,6 +320,16 @@ void status(const std::string& state, const std::string& detail = {}, const char
 
 void runtime_log(int level, const char* msg) { log("%s%s", level >= 2 ? "error: " : level == 1 ? "warning: " : "", msg); }
 
+// The runtime answers OFG_UNSUPPORTED for a size, format or preset and for a GPU or driver alike: whether plain 1080p
+// preset C builds here tells them apart.
+bool runs_here(OfgCreateInfo ci) {
+    ci.width = 1920, ci.height = 1080, ci.format = DXGI_FORMAT_R8G8B8A8_UNORM, ci.color_space = 0, ci.preset = OFG_PRESET_C;
+    OfgContext* ctx = nullptr;
+    if (OfgCreate(&ci, &ctx) != OFG_OK) return false;
+    OfgDestroyNow(ctx);
+    return true;
+}
+
 // f->m held. announce: a notice when it runs (first build and panel changes, not a resize)
 void start_build(const std::shared_ptr<Feature>& f, uint32_t w, uint32_t h, DXGI_FORMAT fmt, bool hdr10, bool announce) {
     if (f->ctx) {
@@ -296,7 +340,7 @@ void start_build(const std::shared_ptr<Feature>& f, uint32_t w, uint32_t h, DXGI
     f->w = w, f->h = h, f->fmt = fmt, f->hdr10 = hdr10;
     f->phase = Phase::Building;
     f->reason.clear();
-    f->refused_in_row = 0;
+    f->fatal = false;
     f->opts_gen = g_opts_gen.load();
     f->status_at = 0;
     const BuildOptions o = f->opts = build_options();
@@ -326,13 +370,16 @@ void start_build(const std::shared_ptr<Feature>& f, uint32_t w, uint32_t h, DXGI
         ci.candidate_pick = o.reflection_guard ? 0.2f : 0.f;
         OfgContext* ctx = nullptr;
         const OfgResult r = OfgCreate(&ci, &ctx);
+        const std::string error = r == OFG_OK ? "" : OfgGetLastError(nullptr);
+        if (r == OFG_OK || (r == OFG_UNSUPPORTED && !g_runs && runs_here(ci))) g_runs = true;
         {
             std::lock_guard<std::mutex> l(f->m);
             if (id != f->build_id) {
                 if (ctx) OfgDestroy(ctx);
             } else if (r != OFG_OK) {
                 f->phase = Phase::Failed;
-                f->reason = OfgGetLastError(nullptr);
+                f->fatal = r != OFG_UNSUPPORTED || !g_runs;
+                f->reason = error;
                 log("not running: %s", f->reason.c_str());
             } else {
                 f->ctx = ctx;
@@ -350,6 +397,8 @@ void start_build(const std::shared_ptr<Feature>& f, uint32_t w, uint32_t h, DXGI
 
 void copy(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, D3D12_RESOURCE_STATES dst_state, ID3D12Resource* src,
           D3D12_RESOURCE_STATES src_state) {
+    const auto x = dst->GetDesc(), y = src->GetDesc();   // another size: the part both have; another format has no copy
+    if (plain_format(x.Format) != plain_format(y.Format)) return;
     D3D12_RESOURCE_BARRIER b[2] = {};
     UINT n = 0;
     auto add = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -361,7 +410,13 @@ void copy(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, D3D12_RESOURCE_S
     add(dst, dst_state, D3D12_RESOURCE_STATE_COPY_DEST);
     add(src, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (n) list->ResourceBarrier(n, b);
-    list->CopyResource(dst, src);
+    if (x.Width == y.Width && x.Height == y.Height) {
+        list->CopyResource(dst, src);
+    } else {
+        const D3D12_TEXTURE_COPY_LOCATION to{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX box{0, 0, 0, UINT(std::min(x.Width, y.Width)), std::min(x.Height, y.Height), 1};
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    }
     for (UINT i = 0; i < n; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
     if (n) list->ResourceBarrier(n, b);
 }
@@ -401,6 +456,7 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const ngx::Param
     if (r == OFG_OK) return f.slot_ready[f.slot % OFG_SLOTS] = true;
     if (r == OFG_ERROR) {
         f.phase = Phase::Failed;
+        f.fatal = true;
         f.reason = OfgGetLastError(f.ctx);
         log("inputs failed, OpenFG off: %s", f.reason.c_str());
     } else if (f.evals < 50 || f.evals % 600 == 0) {
@@ -412,7 +468,6 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const ngx::Param
 // After a generation (f->m held)
 void after_generate(Feature& f, OfgResult r, bool real) {
     if (r == OFG_OK) {
-        f.refused_in_row = 0;
         if (!real) return;
         OfgInfo info{sizeof info};
         if (OfgGetInfo(f.ctx, &info) == OFG_OK && info.gpu_ms_real > 0.f) {
@@ -427,14 +482,17 @@ void after_generate(Feature& f, OfgResult r, bool real) {
         }
         return;
     }
-    f.reason = OfgGetLastError(f.ctx);
-    if (r == OFG_ERROR || ++f.refused_in_row >= 3) {
+    // an output that does not fit is refused until one does: a rebuild cures none
+    const std::string error = OfgGetLastError(f.ctx);
+    if (r == OFG_ERROR) {
         f.phase = Phase::Failed;
-        log("generation failed, OpenFG off: %s", f.reason.c_str());
-    } else {
-        f.w = 0;   // rebuilt at the next real frame
-        log("generation refused: %s", f.reason.c_str());
+        f.fatal = true;
+        log("generation failed, OpenFG off: %s", error.c_str());
+    } else if (error != f.reason) {
+        log("generation refused: %s", error.c_str());
     }
+    f.reason = error;
+    if (r != OFG_ERROR) status(std::string("!") + ONR_T("Not running with these settings"), f.reason);
 }
 
 // ---- the feature, through the shell's NGX hooks ----
@@ -471,8 +529,8 @@ void fg_release(void* ctx) {
         status(onr_asi::enabled() ? ONR_T("Waiting for the game's DLSS Frame Generation") : ONR_T("Off: OptiScaler's frame generation runs"));
 }
 
-// One Evaluate: call k of N, one generated frame each. false = OpenFG cannot run here: the shell hands the feature to
-// OptiScaler (its own frame generation is created with this frame's parameters).
+// One Evaluate: call k of N, one generated frame each. false = OpenFG cannot run here, or not with this configuration:
+// the shell hands the feature to OptiScaler (its own frame generation is created with this frame's parameters).
 bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, std::string& why) {
     const FeatureRef& f = *static_cast<FeatureRef*>(ctx);
     if (!list || !p) {
@@ -500,23 +558,40 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
         if (f->last_eval && GetTickCount64() - f->last_eval > 500) f->gap = true;   // the game stopped evaluating a while (menu, alt-tab)
         f->slot = f->real_frames++;
         f->slot_ready[f->slot % OFG_SLOTS] = false;
-        const auto d = bb->GetDesc();
-        const DXGI_FORMAT fmt = plain_format(d.Format);
-        unsigned hdr = 0;
-        ngx::get_uint(p, "DLSSG.ColorBuffersHDR", hdr);
-        const bool hdr10 = fmt == DXGI_FORMAT_R10G10B10A2_UNORM && hdr && !g_cfg.hdr_pq;
-        const bool same = f->w == uint32_t(d.Width) && f->h == d.Height && f->fmt == fmt && f->hdr10 == hdr10;
-        const bool changed = f->phase == Phase::Ready && f->opts_gen != g_opts_gen.load();   // panel: rebuild with the new options
-        if (f->phase == Phase::Idle || (f->phase != Phase::Building && !same) || changed)
-            start_build(f, uint32_t(d.Width), d.Height, fmt, hdr10, f->phase == Phase::Idle || changed);
+        const Config now = config_of(bb, p);
+        const bool same = f->w == now.w && f->h == now.h && f->fmt == now.fmt && f->hdr10 == now.hdr10;
+        const bool dead = f->phase == Phase::Failed && f->fatal;
+        // panel: rebuild with the new options
+        const bool changed = (f->phase == Phase::Ready || f->phase == Phase::Failed) && f->opts_gen != g_opts_gen.load();
+        if (!dead && (f->phase == Phase::Idle || (f->phase != Phase::Building && !same) || changed))
+        {
+            if (const std::string r = refusal(now); r.empty())
+                start_build(f, now.w, now.h, now.fmt, now.hdr10, f->phase == Phase::Idle || changed);
+            else {
+                f->w = now.w, f->h = now.h, f->fmt = now.fmt, f->hdr10 = now.hdr10, f->opts = now.opts;
+                f->phase = Phase::Failed, f->fatal = false, f->reason = r;
+            }
+        }
         if (f->phase == Phase::Building && g_cfg.wait_for_build) f->built.wait(l, [&] { return f->phase != Phase::Building; });
         if (f->phase == Phase::Failed) {
-            g_blocked = true;   // later features of this session go straight to OptiScaler
+            if (f->fatal) {
+                g_blocked = true;   // later features of this session go straight to OptiScaler
+            } else {
+                const Config was{f->w, f->h, f->fmt, f->hdr10, f->opts};
+                if (refusal(was).empty()) {
+                    std::lock_guard<std::mutex> r(g_refused_m);
+                    g_refused.emplace_back(was, f->reason);
+                }
+                g_handed = uint64_t(g_opts_gen) + 1;
+            }
             why = "OpenFG: " + f->reason;
             status(std::string("!") + ONR_T("Handed back to OptiScaler"), f->reason);
             return false;
         }
-        if (f->phase == Phase::Ready && f->ctx) record_inputs(*f, list, p);
+        if (f->phase == Phase::Ready && f->ctx) {
+            g_handed = 0;
+            record_inputs(*f, list, p);
+        }
     }
     bool made = false;
     if (f->phase == Phase::Ready && f->ctx && (index > 1 || f->slot_ready[f->slot % OFG_SLOTS])) {
@@ -548,6 +623,24 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
     return true;
 }
 
+// OptiScaler took the feature on a refusal: back with the first real frame of a configuration not refused yet
+bool fg_retry(ngx::Parameter* p) {
+    if (!g_handed || g_blocked || !p) return false;
+    unsigned index = 1;
+    ngx::get_uint(p, "DLSSG.MultiFrameIndex", index);
+    ID3D12Resource* bb = resource(p, "DLSSG.Backbuffer");
+    return index <= 1 && bb && refusal(config_of(bb, p)).empty();
+}
+
+// OptiScaler 0.9.5's frame generation ends the game when its create finds no size
+void fg_create_keys(ngx::Parameter* p) {
+    ID3D12Resource* bb = p ? resource(p, "DLSSG.Backbuffer") : nullptr;
+    if (!bb) return;
+    const auto d = bb->GetDesc();
+    p->Set("Width", unsigned(d.Width));
+    p->Set("Height", unsigned(d.Height));
+}
+
 // ---- capability and requirement answers for FrameGeneration ----
 
 ngx::Result __cdecl current_settings(ngx::Handle*, ngx::Parameter* p) {
@@ -555,7 +648,7 @@ ngx::Result __cdecl current_settings(ngx::Handle*, ngx::Parameter* p) {
     p->Set("DLSSG.MustCallEval", 1);
     p->Set("DLSSG.BurstCaptureRunning", 0);
     // after a hand-over OptiScaler's frame generation answers the calls: 2X, as OptiScaler offers it
-    p->Set("DLSSG.MultiFrameCountMax", g_blocked || !onr_asi::enabled() ? 1 : max_generated());
+    p->Set("DLSSG.MultiFrameCountMax", g_blocked || g_handed || !onr_asi::enabled() ? 1 : max_generated());
     return ngx::kSuccess;
 }
 
@@ -566,6 +659,8 @@ ngx::Result __cdecl estimate_vram(uint32_t, uint32_t, uint32_t, uint32_t, uint32
 
 void announce(ngx::Parameter* p) {
     if (!p || !usable()) return;
+    int host = 0;   // an OptiScaler without frame generation has no answer of its own: OpenFG stays offered
+    if (!offered() && ngx::get_int(p, "FrameGeneration.Available", host) && host) return;
     p->Set("FrameGeneration.Available", 1);
     p->Set("FrameGeneration.NeedsUpdatedDriver", 0);
     p->Set("FrameGeneration.FeatureInitResult", 1);
@@ -600,6 +695,7 @@ ngx::Result __cdecl hk_populate(ngx::Parameter* p) {
 
 ngx::Result __cdecl hk_requirements(IDXGIAdapter* adapter, const FeatureDiscoveryInfo* info, FeatureRequirement* out) {
     if (info && out && info->FeatureID == ngx::kFrameGeneration && usable()) {
+        if (!offered() && !ngx::failed(o_requirements(adapter, info, out)) && out->FeatureSupported == 0) return ngx::kSuccess;
         out->FeatureSupported = 0;
         out->MinHWArchitecture = 0;
         strcpy_s(out->MinOSVersion, "10.0.10240.16384");
@@ -609,7 +705,7 @@ ngx::Result __cdecl hk_requirements(IDXGIAdapter* adapter, const FeatureDiscover
 }
 
 ngx::Result __cdecl hk_scratch(int feature, const ngx::Parameter* p, size_t* size) {
-    if (feature == ngx::kFrameGeneration && size && usable()) {
+    if (feature == ngx::kFrameGeneration && size && offered()) {
         *size = 0;
         return ngx::kSuccess;
     }
@@ -640,7 +736,7 @@ bool start(const onr_asi::Host& host) {
     add_options();
     status(ONR_T("Waiting for the game's DLSS Frame Generation"));
     HMODULE m = host.module;
-    if (!onr_asi::install_ngx_d3d12(m, {ngx::kFrameGeneration, kHandleBase, &fg_create, &fg_evaluate, &fg_release})) return false;
+    if (!onr_asi::install_ngx_d3d12(m, {ngx::kFrameGeneration, kHandleBase, &fg_create, &fg_evaluate, &fg_release, 0, &fg_retry, &fg_create_keys})) return false;
     hook(m, "NVSDK_NGX_D3D12_GetFeatureRequirements", &hk_requirements, o_requirements, false);
     hook(m, "NVSDK_NGX_D3D12_GetScratchBufferSize", &hk_scratch, o_scratch, false);
     hook(m, "NVSDK_NGX_D3D12_GetCapabilityParameters", &hk_capability, o_capability, false);

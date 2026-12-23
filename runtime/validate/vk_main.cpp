@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -228,15 +229,15 @@ struct Host {
     }
 };
 
+static std::wstring w(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())).wstring(); }
 static std::vector<char> rd(const std::string& p) {
-    std::ifstream f(p, std::ios::binary);
+    std::ifstream f(w(p), std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + p);
     return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
 }
-static std::wstring w(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 static void logfn(int lvl, const char* m) { fprintf(stderr, "[ofg %d] %s\n", lvl, m); }
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     try {
         if (argc < 9) {
             fprintf(stderr, "usage: see validate/main.cpp\n");
@@ -364,7 +365,7 @@ int main(int argc, char** argv) {
                     auto px = rb(h.download(outs[k], cb));
                     char n[64];
                     snprintf(n, sizeof n, "/f%04d_g%d.rgba8", f, k + 1);
-                    std::ofstream(odir + n, std::ios::binary).write(px.data(), std::streamsize(px.size()));
+                    std::ofstream(w(odir + n), std::ios::binary).write(px.data(), std::streamsize(px.size()));
                 }
             printf("f%d interpolated %u\n", f, interp);
         }
@@ -392,4 +393,16 @@ int main(int argc, char** argv) {
         return 1;
     }
     return 0;
+}
+
+// the arguments in UTF-8, whatever the ANSI code page is
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> s;
+    std::vector<char*> a;
+    for (int i = 0; i < argc; ++i) {
+        const auto u = std::filesystem::path(argv[i]).u8string();
+        s.emplace_back(u.begin(), u.end());
+    }
+    for (auto& x : s) a.push_back(x.data());
+    return run(argc, a.data());
 }

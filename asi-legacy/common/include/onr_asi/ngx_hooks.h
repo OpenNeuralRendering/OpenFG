@@ -8,7 +8,7 @@
 //
 // Fallback: a mod feature whose evaluate fails (or that the user turns off, set_enabled(false)) is handed to the host:
 // the host's feature is created with the parameters of that frame and used from then on under the same handle, so
-// the game never sees the switch.
+// the game never sees the switch. A failure is final unless the mod's retry says otherwise.
 #pragma once
 #include "asi.h"
 #include "ngx.h"
@@ -27,6 +27,10 @@ struct NgxFeature {
     bool (*evaluate)(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* params, std::string& why);
     void (*release)(void* ctx);   // the game released the feature (its GPU work may still be in flight)
     int toggle_key = 0;           // virtual key polled at each evaluate: turns the mod off / on (set_enabled)
+    // Asked at each evaluate of a feature handed over on a failure. true: the mod takes it back with this frame.
+    bool (*retry)(ngx::Parameter* params) = nullptr;
+    // Before the host creates the feature from an evaluate's parameters: writes the create keys the block may lack.
+    void (*create_keys)(ngx::Parameter* params) = nullptr;
 };
 
 // What the game passed to NGX Init (paths the real NGX searches for feature DLLs, the engine).
@@ -42,7 +46,7 @@ bool install_ngx_d3d12(HMODULE host, const NgxFeature& feature);
 NgxInit ngx_init();
 // Off: the mod's features are handed to the host at their next evaluate and new ones go to the host; on: new ones
 // come to the mod, and a feature handed over by turning off is taken back at its next evaluate (one handed over on a
-// failure stays with the host).
+// failure stays with the host until retry).
 void set_enabled(bool on);
 bool enabled();
 // Counters for logs and tests.

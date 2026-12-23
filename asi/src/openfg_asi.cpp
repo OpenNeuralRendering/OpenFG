@@ -52,7 +52,7 @@ constexpr D3D12_RESOURCE_STATES kOutputState = D3D12_RESOURCE_STATE_UNORDERED_AC
 HMODULE g_self = nullptr;
 std::once_flag g_init_once;
 std::atomic<bool> g_asi_ready{false};
-std::atomic<bool> g_blocked{false};
+std::atomic<bool> g_blocked{false};   // OpenFG cannot run here (GPU, driver, weights): off for the session
 std::atomic<bool> g_ngx_inited{false};
 std::atomic<unsigned> g_next_handle_id{kHandleBase};
 
@@ -206,9 +206,12 @@ void runtime_log(int level, const char* msg) {
     ofg::asi::log_msg(ol, "[core] %s", msg ? msg : "");
 }
 
-// Balanced resource copy: leaves both dst and src in their exact entry states.
+// Balanced resource copy: leaves both dst and src in their exact entry states. Of textures of different sizes, the
+// part both have; another format has no copy and is left alone.
 void copy_resource_balanced(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, D3D12_RESOURCE_STATES dst_state,
                             ID3D12Resource* src, D3D12_RESOURCE_STATES src_state) {
+    const auto x = dst->GetDesc(), y = src->GetDesc();
+    if (plain_format(x.Format) != plain_format(y.Format)) return;
     D3D12_RESOURCE_BARRIER b[2] = {};
     UINT n = 0;
     auto add = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -220,7 +223,13 @@ void copy_resource_balanced(ID3D12GraphicsCommandList* list, ID3D12Resource* dst
     add(dst, dst_state, D3D12_RESOURCE_STATE_COPY_DEST);
     add(src, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (n) list->ResourceBarrier(n, b);
-    list->CopyResource(dst, src);
+    if (x.Width == y.Width && x.Height == y.Height) {
+        list->CopyResource(dst, src);
+    } else {
+        const D3D12_TEXTURE_COPY_LOCATION to{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, from{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX box{0, 0, 0, UINT(std::min(x.Width, y.Width)), std::min(x.Height, y.Height), 1};
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    }
     for (UINT i = 0; i < n; ++i) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
     if (n) list->ResourceBarrier(n, b);
 }
@@ -249,7 +258,9 @@ struct Feature {
     ID3D12Resource* last_bb = nullptr;
     uint32_t last_index = 0;
     uint32_t last_count = 1;
-    uint32_t refused_in_row = 0;
+    bool refused = false;          // the last output did not fit: the real frame repeated until one does (a rebuild cures none)
+    bool gap = false;              // a real frame the runtime did not take: the next one starts without history
+    bool fatal = false;            // Failed for good, not for this configuration
     uint64_t evals = 0;
     double sum_real = 0.0, sum_gen = 0.0;
     uint32_t timed = 0;
@@ -294,7 +305,8 @@ std::map<unsigned, std::shared_ptr<Feature>> g_features;
 
 void publish_status_locked(const Feature& f) {
     ofg::asi::StatusSnapshot st;
-    st.phase = int(f.phase);
+    const Phase phase = f.refused ? Phase::Failed : f.phase;
+    st.phase = int(phase);
     st.width = f.w;
     st.height = f.h;
     st.preset = f.build_cfg.preset;
@@ -307,9 +319,21 @@ void publish_status_locked(const Feature& f) {
     st.evals = f.evals;
     st.gpu_name = f.gpu_name;
     st.weights_info = weights_shown();
-    st.message = f.reason;
+    if (phase == Phase::Failed) st.message = f.reason;
     ofg::asi::update_status(st);
 }
+
+// The runtime answers OFG_UNSUPPORTED for a size, format or preset and for a GPU or driver alike: whether plain 1080p
+// preset C builds here tells them apart.
+bool runs_here(OfgCreateInfo ci) {
+    ci.width = 1920, ci.height = 1080, ci.format = DXGI_FORMAT_R8G8B8A8_UNORM, ci.color_space = 0, ci.preset = OFG_PRESET_C;
+    OfgContext* ctx = nullptr;
+    if (OfgCreate(&ci, &ctx) != OFG_OK) return false;
+    OfgDestroyNow(ctx);
+    return true;
+}
+
+std::atomic<bool> g_runs{false};   // a build worked in this session: a refusal is about the configuration
 
 // Called with f->m held. Joins any finished prior build thread safely (temporarily releasing lock if needed).
 void start_build(const std::shared_ptr<Feature>& f, std::unique_lock<std::mutex>& lk,
@@ -335,7 +359,8 @@ void start_build(const std::shared_ptr<Feature>& f, std::unique_lock<std::mutex>
     f->hdr10 = hdr10;
     f->phase = Phase::Building;
     f->reason.clear();
-    f->refused_in_row = 0;
+    f->refused = f->gap = false;
+    f->fatal = false;
     f->opts_gen = ofg::asi::settings_generation();
     f->build_cfg = ofg::asi::current_settings();
     f->status_at = 0;
@@ -345,6 +370,7 @@ void start_build(const std::shared_ptr<Feature>& f, std::unique_lock<std::mutex>
 
     if (dll.empty()) {
         f->phase = Phase::Failed;
+        f->fatal = true;
         f->reason = "nvngx_dlssg.dll not found (provide via game folder or [Plugin.openfg-amd] DlssgPath)";
         ofg::asi::log_msg(OptiLog_Error, "cannot build OpenFG: %s", f->reason.c_str());
         publish_status_locked(*f);
@@ -389,6 +415,7 @@ void start_build(const std::shared_ptr<Feature>& f, std::unique_lock<std::mutex>
             } else {
                 const char* e = OfgGetLastError(nullptr);
                 err_msg = (e && *e) ? e : "OfgCreate failed";
+                if (r == OFG_UNSUPPORTED && !g_runs && runs_here(ci)) g_runs = true;
             }
         }
         if (!ofg::is_process_exiting()) {
@@ -398,11 +425,13 @@ void start_build(const std::shared_ptr<Feature>& f, std::unique_lock<std::mutex>
                     if (ctx) OfgDestroy(ctx);
                 } else if (r != OFG_OK || !ctx) {
                     f->phase = Phase::Failed;
+                    f->fatal = r != OFG_UNSUPPORTED || !g_runs;
                     f->reason = err_msg;
                     ofg::asi::log_msg(OptiLog_Error, "OpenFG build failed: %s", f->reason.c_str());
                     publish_status_locked(*f);
                 } else {
                     f->ctx = ctx;
+                    g_runs = true;
                     f->gpu_name = gpu_name;
                     f->phase = Phase::Ready;
                     ofg::asi::log_msg(OptiLog_Info, "OpenFG ready at %ux%u (%s)", w, h, gpu_name.c_str());
@@ -429,7 +458,7 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const NVSDK_NGX_
     ofg_ngx::get_uint(p, "DLSSG.DepthInverted", inverted);
     ofg_ngx::get_uint(p, "DLSSG.Reset", reset);
     in.depth_inverted = inverted ? 1u : 0u;
-    in.reset = reset ? 1u : 0u;
+    in.reset = reset || f.gap ? 1u : 0u;
     float scale[2] = {};
     ofg_ngx::get_float(p, "DLSSG.MvecScaleX", scale[0]);
     ofg_ngx::get_float(p, "DLSSG.MvecScaleY", scale[1]);
@@ -449,6 +478,7 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const NVSDK_NGX_
     }
     if (r == OFG_ERROR) {
         f.phase = Phase::Failed;
+        f.fatal = true;
         f.reason = OfgGetLastError(f.ctx);
         ofg::asi::log_msg(OptiLog_Error, "OfgRecordFrameInputs failed: %s", f.reason.c_str());
     } else if (f.evals < 20 || f.evals % 600 == 0) {
@@ -458,8 +488,9 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const NVSDK_NGX_
 }
 
 void after_generate(Feature& f, OfgResult r, bool real) {
+    if (real) f.gap = r != OFG_OK;
+    f.refused = r == OFG_BAD_ARGS;
     if (r == OFG_OK) {
-        f.refused_in_row = 0;
         if (!real) return;
         OfgInfo info{sizeof info};
         if (OfgGetInfo(f.ctx, &info) == OFG_OK && info.gpu_ms_real > 0.f) {
@@ -478,14 +509,15 @@ void after_generate(Feature& f, OfgResult r, bool real) {
         }
         return;
     }
-    f.reason = OfgGetLastError(f.ctx);
-    if (r == OFG_ERROR || ++f.refused_in_row >= 3) {
+    const std::string error = OfgGetLastError(f.ctx);
+    if (r == OFG_ERROR) {
         f.phase = Phase::Failed;
-        ofg::asi::log_msg(OptiLog_Error, "OfgRecordGenerateIndexed failed: %s", f.reason.c_str());
-    } else {
-        f.w = 0;
-        ofg::asi::log_msg(OptiLog_Warn, "OfgRecordGenerateIndexed refused: %s", f.reason.c_str());
+        f.fatal = true;
+        ofg::asi::log_msg(OptiLog_Error, "OfgRecordGenerateIndexed failed: %s", error.c_str());
+    } else if (error != f.reason) {
+        ofg::asi::log_msg(OptiLog_Warn, "OfgRecordGenerateIndexed refused: %s", error.c_str());
     }
+    f.reason = error;
 }
 
 // ---- NGX Provider callbacks & exports (OptiProvider_Dlssg) ----
@@ -711,18 +743,20 @@ NVSDK_NGX_Result OFG_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             ofg_ngx::get_uint(p, "DLSSG.ColorBuffersHDR", hdr);
             const bool hdr10 = (fmt == DXGI_FORMAT_R10G10B10A2_UNORM) && hdr && !cfg.hdr_pq;
             const bool same = (f->w == uint32_t(d.Width) && f->h == d.Height && f->fmt == fmt && f->hdr10 == hdr10);
-            const bool changed = (f->phase == Phase::Ready && f->opts_gen != ofg::asi::settings_generation());
-            if (f->phase == Phase::Idle || (f->phase != Phase::Building && !same) || changed) {
+            // a refusal holds for these sizes, formats and options only: any change builds again
+            const bool dead = f->phase == Phase::Failed && f->fatal;
+            const bool changed = ((f->phase == Phase::Ready || f->phase == Phase::Failed) && f->opts_gen != ofg::asi::settings_generation());
+            if (!dead && (f->phase == Phase::Idle || (f->phase != Phase::Building && !same) || changed)) {
                 start_build(f, lk, uint32_t(d.Width), d.Height, fmt, hdr10);
             }
             if (f->phase == Phase::Building && cfg.wait_for_build) {
                 f->built.wait(lk, [&] { return f->phase != Phase::Building || ofg::is_process_exiting(); });
             }
-            if (f->phase == Phase::Failed) {
+            if (f->phase == Phase::Failed) publish_status_locked(*f);
+            if (f->phase == Phase::Failed && f->fatal) {
                 g_blocked.store(true, std::memory_order_release);
-                publish_status_locked(*f);
                 return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
-            }
+            }   // a refused configuration: the real frame again below, as while building
             if (f->phase == Phase::Ready && f->ctx) {
                 record_inputs(*f, list, p);
             }
@@ -737,9 +771,9 @@ NVSDK_NGX_Result OFG_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             const OfgResult r = OfgRecordGenerateIndexed(f->ctx, list, f->slot % OFG_SLOTS, &tb, &to, index, count, &interp);
             after_generate(*f, r, index == 1);
             made = (r == OFG_OK);
+            if (!made) publish_status_locked(*f);
             if (f->phase == Phase::Failed) {
                 g_blocked.store(true, std::memory_order_release);
-                publish_status_locked(*f);
                 return NVSDK_NGX_Result_Fail;
             }
         }

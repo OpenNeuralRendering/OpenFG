@@ -43,7 +43,7 @@ std::vector<DllCandidate> find_nvidia_dll(const DllSearch& s) {
         return true;
     };
 
-    if (!s.override_path.empty()) add(s.override_path, "ini");
+    if (!s.override_path.empty()) add(fs::is_directory(s.override_path, ec) ? fs::path(s.override_path) / s.file : fs::path(s.override_path), "ini");
     if (!s.data_dir.empty())
         for (const auto& e : fs::directory_iterator(s.data_dir, ec))
             if (ours(e.path().filename().wstring())) add(e.path(), "plugin data folder");

@@ -26,7 +26,7 @@ public:
     void destroy(Buffer&) override {}
     void upload(const Buffer&, const void*, uint64_t, uint64_t) override {}
     void download(const Buffer&, void*, uint64_t, uint64_t) override {}
-    Kernel load(const std::string&, uint32_t) override { return {}; }
+    Kernel load(const std::filesystem::path&, uint32_t) override { return {}; }
     void destroy(Kernel&) override {}
     void dispatch(const Kernel&, const void*, uint32_t, uint32_t, uint32_t, uint32_t) override {}
     void barrier() override {}

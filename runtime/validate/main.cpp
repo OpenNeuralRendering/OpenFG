@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -228,12 +229,12 @@ struct Host {
     }
 };
 
+static std::wstring w(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())).wstring(); }
 static std::vector<char> rd(const std::string& p) {
-    std::ifstream f(p, std::ios::binary);
+    std::ifstream f(w(p), std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + p);
     return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
 }
-static std::wstring w(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 extern "C" __declspec(dllimport) OfgResult OfgDebugDownload(OfgContext* ctx, const char* name, void* dst, uint64_t* size);
 
 static void logfn(int lvl, const char* m) { fprintf(stderr, "[ofg %d] %s\n", lvl, m); }
@@ -242,7 +243,7 @@ static uint32_t preset() {
     return p && *p == 'A' ? OFG_PRESET_A : OFG_PRESET_C;
 }
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     try {
         Host h;
         h.init();
@@ -417,7 +418,7 @@ int main(int argc, char** argv) {
                     auto px = h.download(outs[k], cb, OS);
                     char n[64];
                     snprintf(n, sizeof n, "/f%04d_g%d.rgba8", f, k + 1);
-                    std::ofstream(odir + n, std::ios::binary).write(px.data(), std::streamsize(px.size()));
+                    std::ofstream(w(odir + n), std::ios::binary).write(px.data(), std::streamsize(px.size()));
                 }
             if (f == dump) {
                 const char* names[] = {"c.0e", "c.0f", "c.11", "c.13", "c.14", "c.07", "c.15", "c.21", "c.23", "p.0e", "p.11", "p.21", "p.23", "r_12",
@@ -427,7 +428,7 @@ int main(int argc, char** argv) {
                     std::vector<char> v(64u << 20);
                     uint64_t sz = v.size();
                     if (OfgDebugDownload(ctx, nm, v.data(), &sz) != OFG_OK) { fprintf(stderr, "dump %s: %s\n", nm, OfgGetLastError(ctx)); continue; }
-                    std::ofstream(odir + "/dump_" + nm + ".bin", std::ios::binary).write(v.data(), std::streamsize(sz));
+                    std::ofstream(w(odir + "/dump_" + nm + ".bin"), std::ios::binary).write(v.data(), std::streamsize(sz));
                 }
             }
             printf("f%d interpolated %u, record %.2f ms\n", f, interp, g_rec_ms);
@@ -453,4 +454,16 @@ int main(int argc, char** argv) {
         return 1;
     }
     return 0;
+}
+
+// the arguments in UTF-8, whatever the ANSI code page is
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> s;
+    std::vector<char*> a;
+    for (int i = 0; i < argc; ++i) {
+        const auto u = std::filesystem::path(argv[i]).u8string();
+        s.emplace_back(u.begin(), u.end());
+    }
+    for (auto& x : s) a.push_back(x.data());
+    return run(argc, a.data());
 }

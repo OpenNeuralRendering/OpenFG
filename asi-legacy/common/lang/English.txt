@@ -171,6 +171,9 @@ msgstr "Waiting for the game's DLSS Frame Generation"
 msgid "Off: OptiScaler's frame generation runs"
 msgstr "Off: OptiScaler's frame generation runs"
 
+msgid "Not running with these settings"
+msgstr "Not running with these settings"
+
 msgid "Handed back to OptiScaler"
 msgstr "Handed back to OptiScaler"
 

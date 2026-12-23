@@ -170,6 +170,9 @@ msgstr "等待游戏的 DLSS 帧生成"
 msgid "Off: OptiScaler's frame generation runs"
 msgstr "已关闭：运行 OptiScaler 的帧生成"
 
+msgid "Not running with these settings"
+msgstr "当前设置下无法运行"
+
 msgid "Handed back to OptiScaler"
 msgstr "已交还给 OptiScaler"
 

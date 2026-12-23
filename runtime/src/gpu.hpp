@@ -7,6 +7,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,6 +30,12 @@ void set_process_exiting();
 bool is_process_exiting();
 // Accepted for openfg-amd.asi's Shutdown: OfgDestroy already frees a context 2 s later, nothing is waited on here
 void drain_retired_contexts(uint32_t timeout_ms);
+
+// a path for a message, in UTF-8: path::string() throws on a name the ANSI code page does not have
+inline std::string text(const std::filesystem::path& p) {
+    const auto s = p.u8string();
+    return {s.begin(), s.end()};
+}
 
 struct VkInst;   // vkinst.hpp
 
@@ -67,7 +74,7 @@ public:
     VkCompiler();
     ~VkCompiler();
     bool init(const uint8_t luid[8], std::string& err);
-    std::vector<uint8_t> pipeline_elf(const std::string& spv_path, uint32_t subgroup);
+    std::vector<uint8_t> pipeline_elf(const std::filesystem::path& spv_path, uint32_t subgroup);
     std::string name, driver_info;
     uint32_t driver_version = 0;
     bool coopmat = false;
@@ -105,7 +112,7 @@ public:
     virtual void destroy(Buffer& b) = 0;
     virtual void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) = 0;
     virtual void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) = 0;
-    virtual Kernel load(const std::string& spv_path, uint32_t subgroup = 0) = 0;
+    virtual Kernel load(const std::filesystem::path& spv_path, uint32_t subgroup = 0) = 0;
     virtual void destroy(Kernel& k) = 0;
     virtual void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) = 0;
     virtual void barrier() = 0;   // the dispatches before seen by the ones after (all buffers)
@@ -149,7 +156,7 @@ public:
     void destroy(Buffer& b) override;
     void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) override;   // own list, waits
     void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) override;       // own list, waits
-    Kernel load(const std::string& spv_path, uint32_t subgroup = 0) override;
+    Kernel load(const std::filesystem::path& spv_path, uint32_t subgroup = 0) override;
     void destroy(Kernel& k) override;
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
     void barrier() override;   // UAV barrier (all buffers)
@@ -159,10 +166,10 @@ public:
     void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) override;
 
 private:
-    std::vector<uint8_t> elf_of(const std::string& spv_path, uint32_t subgroup);
-    Kernel load_elf(const std::string& spv_path, uint32_t subgroup, bool desc);
-    bool desc_works(const std::string& fill32_spv);
-    bool fill_check(const std::string& fill32_spv, bool desc);
+    std::vector<uint8_t> elf_of(const std::filesystem::path& spv_path, uint32_t subgroup);
+    Kernel load_elf(const std::filesystem::path& spv_path, uint32_t subgroup, bool desc);
+    bool desc_works(const std::filesystem::path& fill32_spv);
+    bool fill_check(const std::filesystem::path& fill32_spv, bool desc);
     VkCompiler* compiler();
     bool wait_own();   // false: the own list did not finish in 20 s
     void bury(IUnknown* u);
@@ -219,7 +226,7 @@ public:
     void destroy(Buffer& b) override;
     void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) override;   // at the next bind
     void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) override;       // not offered (throws)
-    Kernel load(const std::string& spv_path, uint32_t subgroup = 0) override;
+    Kernel load(const std::filesystem::path& spv_path, uint32_t subgroup = 0) override;
     void destroy(Kernel& k) override;
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
     void barrier() override;

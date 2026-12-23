@@ -481,6 +481,7 @@ void D3dGpu::copy_texture_to_buffer(const Img& img, const Buffer& dst, uint64_t 
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
     cl_->ResourceBarrier(nb, bar);
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
+    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     dev_->GetCopyableFootprints(&rd, 0, 1, off, &fp, nullptr, nullptr, nullptr);
     fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
@@ -505,6 +506,7 @@ void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img
     const UINT nb = state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2;
     cl_->ResourceBarrier(nb, bar);
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
+    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     dev_->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
     fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
@@ -519,14 +521,14 @@ void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img
     if (prof_) stamp("copy_b2t");
 }
 
-std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgroup) {
+std::vector<uint8_t> D3dGpu::elf_of(const std::filesystem::path& spv_path, uint32_t subgroup) {
     std::ifstream f(spv_path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + spv_path);
+    if (!f) throw std::runtime_error("cannot open " + text(spv_path));
     std::vector<char> spv((std::istreambuf_iterator<char>(f)), {});
     uint64_t key = fnv(spv.data(), spv.size(), fnv(&subgroup, 4));
     std::filesystem::path file;
     if (!cache_.empty()) {
-        file = std::filesystem::path(cache_) / (std::filesystem::path(spv_path).stem().string() + "-" + hex(key) + ".elf");
+        file = std::filesystem::path(cache_) / (spv_path.stem().string() + "-" + hex(key) + ".elf");
         std::ifstream c(file, std::ios::binary);
         std::vector<uint8_t> d((std::istreambuf_iterator<char>(c)), {});
         uint64_t h = 0;
@@ -536,7 +538,7 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgro
         }
     }
     std::vector<uint8_t> elf = compiler()->pipeline_elf(spv_path, subgroup);
-    if (elf.empty()) throw std::runtime_error("the Vulkan driver gave no pipeline ELF for " + spv_path);
+    if (elf.empty()) throw std::runtime_error("the Vulkan driver gave no pipeline ELF for " + text(spv_path));
     ++misses_;
     if (!file.empty()) {
         std::error_code ec;
@@ -559,8 +561,8 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::string& spv_path, uint32_t subgro
 // the ELF and the D3D12 runtime knows the PSO's root signature (after CreateComputePipelineFromElf it knows none, and
 // the debug layer flags every Dispatch, docs/D3D12-DEBUG.md). Not documented as such, so the first load runs fill32
 // built that way and checks what it wrote; anything else and every PSO comes from CreateComputePipelineFromElf.
-Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
-    if (desc_ < 0) desc_ = !getenv("OFG_ELF_ONLY") && desc_works((std::filesystem::path(spv_path).parent_path() / "fill32.spv").string());   // env: tests, A/B
+Kernel D3dGpu::load(const std::filesystem::path& spv_path, uint32_t subgroup) {
+    if (desc_ < 0) desc_ = !getenv("OFG_ELF_ONLY") && desc_works(spv_path.parent_path() / "fill32.spv");   // env: tests, A/B
     if (desc_ == 1) {
         try {
             return load_elf(spv_path, subgroup, true);
@@ -572,7 +574,7 @@ Kernel D3dGpu::load(const std::string& spv_path, uint32_t subgroup) {
 
 // Only a PSO the driver refuses is an answer; a list that does not finish or a removed device is thrown (the readback was
 // never written, and nothing more of ours should run).
-bool D3dGpu::desc_works(const std::string& fill32_spv) {
+bool D3dGpu::desc_works(const std::filesystem::path& fill32_spv) {
     try {
         Kernel k = load_elf(fill32_spv, 0, true);
         destroy(k);
@@ -584,7 +586,7 @@ bool D3dGpu::desc_works(const std::string& fill32_spv) {
     return false;
 }
 
-bool D3dGpu::fill_check(const std::string& fill32_spv, bool desc) {
+bool D3dGpu::fill_check(const std::filesystem::path& fill32_spv, bool desc) {
     Kernel k = load_elf(fill32_spv, 0, desc);
     Buffer b = create(256);
     const struct { uint64_t buf; uint32_t n, v; } p{b.addr, 64, 0x0fc0ffeeu};
@@ -597,21 +599,21 @@ bool D3dGpu::fill_check(const std::string& fill32_spv, bool desc) {
     return std::all_of(v, v + 64, [](uint32_t x) { return x == 0x0fc0ffeeu; });
 }
 
-Kernel D3dGpu::load_elf(const std::string& spv_path, uint32_t subgroup, bool desc) {
+Kernel D3dGpu::load_elf(const std::filesystem::path& spv_path, uint32_t subgroup, bool desc) {
     std::vector<uint8_t> elf = elf_of(spv_path, subgroup);
     if (!mach_ && elf.size() > 0x34 && !memcmp(elf.data(), "\x7f" "ELF", 4)) mach_ = elf[0x30];
     std::vector<uint8_t> patched;
     try {
         patched = patch_elf(elf);
     } catch (const std::exception& x) {
-        throw std::runtime_error(std::filesystem::path(spv_path).stem().string() + ": " + x.what());
+        throw std::runtime_error(spv_path.stem().string() + ": " + x.what());
     }
     AmdElfInfo info;
     info.elf = patched.data();
     info.size = patched.size();
     elf_threads(elf, info.threads);
     Kernel k;
-    k.name = std::filesystem::path(spv_path).stem().string();
+    k.name = spv_path.stem().string();
     ID3D12PipelineState* pso = nullptr;
     if (desc) {
         static constexpr uint8_t kNopCs[] = {
@@ -624,7 +626,7 @@ Kernel D3dGpu::load_elf(const std::string& spv_path, uint32_t subgroup, bool des
     } else {
         check(static_cast<AmdDevice5*>(ext_)->CreateComputePipelineFromElf(&info, IID_PPV_ARGS(&pso)), ("CreateComputePipelineFromElf " + k.name).c_str());
     }
-    pso->SetName(std::filesystem::path(spv_path).stem().wstring().c_str());
+    pso->SetName(spv_path.stem().wstring().c_str());
     k.pso = pso;
     return k;
 }

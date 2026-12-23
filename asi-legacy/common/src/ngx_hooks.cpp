@@ -62,7 +62,8 @@ struct Entry {
     void* ctx = nullptr;                // the mod's context, null once handed over
     ngx::Handle* host_handle = nullptr; // the host's feature after a hand-over
     bool host_failed = false;           // the host could not take it either
-    bool mod_failed = false;            // handed over on a failure: never taken back
+    bool mod_failed = false;            // handed over on a failure: taken back only when the mod's retry says so
+    std::vector<std::pair<ngx::Handle*, ULONGLONG>> old;   // the host's features after a take-back: released 2 s later, lists may still run
 };
 
 NgxFeature g_f{};
@@ -170,6 +171,13 @@ Entry* find(const ngx::Handle* h) {
     return it == g_entries.end() || it->second->handle != h ? nullptr : it->second.get();
 }
 
+void release_old(Entry& e, ULONGLONG age) {
+    while (!e.old.empty() && GetTickCount64() - e.old.front().second >= age) {
+        o_release(e.old.front().first);
+        e.old.erase(e.old.begin());
+    }
+}
+
 // The host's own feature in place of the mod's, made from this frame's parameters (the game keeps the create keys in
 // the block it evaluates with). The mod's context goes away.
 ngx::Result hand_over(Entry& e, ID3D12GraphicsCommandList* list, ngx::Parameter* params, const char* why) {
@@ -181,6 +189,7 @@ ngx::Result hand_over(Entry& e, ID3D12GraphicsCommandList* list, ngx::Parameter*
         if (e.mod_failed) ui::notify("handed back to OptiScaler: %s", why);
     }
     if (!e.host_handle && !e.host_failed) {
+        if (g_f.create_keys) g_f.create_keys(params);
         const ngx::Result r = o_create(list, g_f.feature, params, &e.host_handle);
         if (ngx::failed(r) || !e.host_handle) {
             e.host_failed = true;
@@ -199,7 +208,9 @@ ngx::Result evaluate(ngx::PfnEvaluate orig, ID3D12GraphicsCommandList* list, con
         if (g_on) ui::notify("on (%s)", key_name(g_f.toggle_key).c_str());
         else ui::notify("off, %s (%s turns it back on)", host_does(), key_name(g_f.toggle_key).c_str());
     }
-    if (!e->ctx && g_on && !e->mod_failed) {   // turned back on: the mod takes its feature back
+    release_old(*e, 2000);
+    // turned back on, or something changed since the failure: the mod takes its feature back
+    if (!e->ctx && g_on && (!e->mod_failed || (g_f.retry && g_f.retry(params)))) {
         std::string why;
         void* ctx = nullptr;
         try {
@@ -208,8 +219,8 @@ ngx::Result evaluate(ngx::PfnEvaluate orig, ID3D12GraphicsCommandList* list, con
             why = "exception in create";
         }
         if (ctx) {
-            if (e->host_handle) o_release(e->host_handle);
-            e->host_handle = nullptr, e->host_failed = false, e->ctx = ctx;
+            if (e->host_handle) e->old.emplace_back(e->host_handle, GetTickCount64());
+            e->host_handle = nullptr, e->host_failed = false, e->mod_failed = false, e->ctx = ctx;
             log("handle 0x%08X: taken back from the host", e->handle->Id);
         } else {
             e->mod_failed = true;
@@ -259,6 +270,7 @@ ngx::Result __cdecl hk_release(ngx::Handle* h) {
     if (!e) return o_release(h);
     if (e->ctx) g_f.release(e->ctx);
     if (e->host_handle) o_release(e->host_handle);
+    release_old(*e, 0);
     log("handle 0x%08X: released", h->Id);
     delete e->handle;
     return ngx::kSuccess;

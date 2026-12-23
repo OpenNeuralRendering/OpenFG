@@ -258,7 +258,7 @@ struct OfgContext {
     const Kernel& K(const char* n) {
         auto it = k.find(n);
         if (it != k.end()) return it->second;
-        return k[n] = gpu->load((spv / (std::string(n) + ".spv")).string());
+        return k[n] = gpu->load(spv / (std::string(n) + ".spv"));
     }
     void run(const char* n, uint32_t gx, uint32_t gy, uint32_t gz, const PC& pc) { gpu->dispatch(K(n), pc.b, pc.n, gx, gy, gz); }
     void run(const char* n, std::pair<uint32_t, uint32_t> g, const PC& pc) { run(n, g.first, g.second, 1, pc); }

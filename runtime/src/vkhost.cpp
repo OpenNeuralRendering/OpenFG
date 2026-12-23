@@ -640,10 +640,10 @@ void VkHostGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t
 
 void VkHostGpu::download(const Buffer&, void*, uint64_t, uint64_t) { throw std::runtime_error("download: not on the Vulkan host"); }
 
-Kernel VkHostGpu::load(const std::string& path, uint32_t subgroup) {
+Kernel VkHostGpu::load(const std::filesystem::path& path, uint32_t subgroup) {
     Impl& m = *p_;
     std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + path);
+    if (!f) throw std::runtime_error("cannot open " + text(path));
     std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
     VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smi.codeSize = code.size();
@@ -665,7 +665,7 @@ Kernel VkHostGpu::load(const std::string& path, uint32_t subgroup) {
     VkPipeline pipe = VK_NULL_HANDLE;
     const VkResult r = m.CreateComputePipelines(m.dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
     m.DestroyShaderModule(m.dev, mod, nullptr);
-    check(r, ("vkCreateComputePipelines " + path).c_str());
+    check(r, ("vkCreateComputePipelines " + text(path)).c_str());
     if (probe) {
         VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
         ei.pipeline = pipe;
@@ -687,8 +687,7 @@ Kernel VkHostGpu::load(const std::string& path, uint32_t subgroup) {
     ++misses_;
     Kernel k;
     k.pso = pipe;
-    k.name = path.substr(path.find_last_of("/\\") + 1);
-    k.name = k.name.substr(0, k.name.rfind('.'));
+    k.name = path.stem().string();
     return k;
 }
 

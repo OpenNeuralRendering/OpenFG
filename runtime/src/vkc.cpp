@@ -117,9 +117,9 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
     }
 }
 
-std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t subgroup) {
+std::vector<uint8_t> VkCompiler::pipeline_elf(const std::filesystem::path& path, uint32_t subgroup) {
     std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + path);
+    if (!f) throw std::runtime_error("cannot open " + text(path));
     std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
     VkShaderModule mod = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -153,7 +153,7 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t 
             for (uint32_t i = 0; i < n; ++i) data[i].resize(rs[i].dataSize), rs[i].pData = data[i].data();
             p_->ir(p_->dev, &ei, &n, rs.data());
             if (const char* sd = getenv("OFG_STATS"); sd && *sd) {   // dev only: statistics + text representations
-                std::string stem = std::filesystem::path(path).stem().string();
+                std::string stem = path.stem().string();
                 std::ofstream o(std::string(sd) + "/" + stem + ".txt");
                 auto st = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(vkGetDeviceProcAddr(p_->dev, "vkGetPipelineExecutableStatisticsKHR"));
                 uint32_t ns = 0;
@@ -181,7 +181,7 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::string& path, uint32_t 
         vkDestroyPipeline(p_->dev, pipe, nullptr);
     }
     vkDestroyShaderModule(p_->dev, mod, nullptr);
-    check(r, ("vkCreateComputePipelines " + path).c_str());
+    check(r, ("vkCreateComputePipelines " + text(path)).c_str());
     return elf;
 }
 
