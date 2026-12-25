@@ -209,16 +209,25 @@ struct Config {
     BuildOptions opts;
     bool operator==(const Config&) const = default;
 };
+struct Refused {
+    Config config;
+    std::string reason;    // the runtime's
+    ULONGLONG until = 0;   // tick it holds to, 0 = for the session
+};
 std::mutex g_refused_m;
-std::vector<std::pair<Config, std::string>> g_refused;   // with the runtime's reason
+std::vector<Refused> g_refused;
+std::atomic<int> g_no_memory{0};     // builds in a row that found none
 std::atomic<uint64_t> g_handed{0};   // g_opts_gen + 1 of the refusal OptiScaler generates for, 0 = none
 
 std::string refusal(const Config& c) {
     std::lock_guard<std::mutex> l(g_refused_m);
-    for (const auto& [r, reason] : g_refused)
-        if (r == c) return reason;
+    std::erase_if(g_refused, [](const Refused& r) { return r.until && GetTickCount64() > r.until; });
+    for (const auto& r : g_refused)
+        if (r.config == c) return r.reason;
     return {};
 }
+
+bool no_memory(const std::string& error) { return error.find("(0x8007000e)") != std::string::npos; }   // of the moment, not of the session
 
 std::atomic<bool> g_runs{false};   // a build worked in this session: a refusal is about the configuration
 
@@ -378,7 +387,7 @@ void start_build(const std::shared_ptr<Feature>& f, uint32_t w, uint32_t h, DXGI
                 if (ctx) OfgDestroy(ctx);
             } else if (r != OFG_OK) {
                 f->phase = Phase::Failed;
-                f->fatal = r != OFG_UNSUPPORTED || !g_runs;
+                f->fatal = !no_memory(error) && (r != OFG_UNSUPPORTED || !g_runs);
                 f->reason = error;
                 log("not running: %s", f->reason.c_str());
             } else {
@@ -439,6 +448,7 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const ngx::Param
     ngx::get_uint(p, "DLSSG.Reset", reset);
     in.depth_inverted = inverted ? 1 : 0;
     in.reset = reset || f.gap ? 1 : 0;
+    in.keep = 1;   // index 1 comes next, on this list
     // DLSSG.MvecScale is Streamline's mvecScale times the render size
     float scale[2] = {};
     ngx::get_float(p, "DLSSG.MvecScaleX", scale[0]);
@@ -529,6 +539,45 @@ void fg_release(void* ctx) {
         status(onr_asi::enabled() ? ONR_T("Waiting for the game's DLSS Frame Generation") : ONR_T("Off: OptiScaler's frame generation runs"));
 }
 
+// Zeroes DLSSG.OutputDisableInterpolation: Streamline drops the generated frame when it is set, and makes its buffer
+// again, with whatever the memory held, after every resize.
+void clear_disable_interpolation(ID3D12GraphicsCommandList* list, ID3D12Resource* flag) {
+    constexpr UINT64 size = 256;
+    static std::mutex m;
+    static ID3D12Resource* zeros = nullptr;
+    static ID3D12Device* owner = nullptr;
+    if (!flag || flag->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return;
+    ID3D12Device* device = nullptr;
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
+    device->Release();   // the list keeps it
+    std::lock_guard<std::mutex> l(m);
+    if (!zeros || owner != device) {
+        if (zeros) zeros->Release();
+        zeros = nullptr;
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&zeros)))) return;
+        // written: the memory can come with garbage
+        void* data = nullptr;
+        const D3D12_RANGE none{};
+        if (FAILED(zeros->Map(0, &none, &data))) {
+            zeros->Release();
+            zeros = nullptr;
+            return;
+        }
+        memset(data, 0, size);
+        zeros->Unmap(0, nullptr);
+        owner = device;
+    }
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {flag, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1, &b);
+    list->CopyBufferRegion(flag, 0, zeros, 0, std::min(flag->GetDesc().Width, size));
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    list->ResourceBarrier(1, &b);
+}
+
 // One Evaluate: call k of N, one generated frame each. false = OpenFG cannot run here, or not with this configuration:
 // the shell hands the feature to OptiScaler (its own frame generation is created with this frame's parameters).
 bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, std::string& why) {
@@ -544,6 +593,7 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
         why = "no DLSSG.Backbuffer / DLSSG.OutputInterpolated";
         return false;
     }
+    clear_disable_interpolation(list, resource(p, "DLSSG.OutputDisableInterpolation"));
     // without the keys, calls on the same backbuffer are the next frames of the same real one
     unsigned index = 1, count = 1;
     const bool has_index = ngx::get_uint(p, "DLSSG.MultiFrameIndex", index);
@@ -580,7 +630,7 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
                 const Config was{f->w, f->h, f->fmt, f->hdr10, f->opts};
                 if (refusal(was).empty()) {
                     std::lock_guard<std::mutex> r(g_refused_m);
-                    g_refused.emplace_back(was, f->reason);
+                    g_refused.push_back({was, f->reason, no_memory(f->reason) && ++g_no_memory < 4 ? GetTickCount64() + 60000 : 0});
                 }
                 g_handed = uint64_t(g_opts_gen) + 1;
             }
@@ -589,7 +639,7 @@ bool fg_evaluate(void* ctx, ID3D12GraphicsCommandList* list, ngx::Parameter* p, 
             return false;
         }
         if (f->phase == Phase::Ready && f->ctx) {
-            g_handed = 0;
+            g_handed = 0, g_no_memory = 0;
             record_inputs(*f, list, p);
         }
     }

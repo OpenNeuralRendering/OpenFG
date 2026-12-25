@@ -9,6 +9,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t T, mask, fa, fb, oa, ob, ow;
     int W, H, Wt, Ht, pl, pr, pt, pb;
     int t16;   // 1: T is the DL1Net's f16 output as it is (no h2f pass; f16 -> f32 is exact)
+    int force;   // 0: fa, fb not read
 } p;
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
@@ -23,14 +24,14 @@ void main() {
         a0 = h2f(uint(T.v[b])), a1 = h2f(uint(T.v[b + 4u])), b0 = h2f(uint(T.v[b + 8u])), b1 = h2f(uint(T.v[b + 12u]));
     } else a0 = FBuf(p.T).v[b], a1 = FBuf(p.T).v[b + 4u], b0 = FBuf(p.T).v[b + 8u], b1 = FBuf(p.T).v[b + 12u];
     int i = y * p.W + x;
-    float m = FBuf(p.mask).v[i];
+    float m = div255(uint(HBuf(p.mask).v[i]));
     precise float na = -1000.0 - a0, nb = -1000.0 - b0;
     a0 = pfma(na, m, a0);
     b0 = pfma(nb, m, b0);
     float w = sigmoid_diff(b0, b1);
-    if (FBuf(p.fa).v[i] > 0.99) { precise float q = a0 + -1000.0, r = a1 + 1000.0; a0 = q; a1 = r; }
-    if (FBuf(p.fb).v[i] > 0.99) { precise float q = b0 + -1000.0, r = b1 + 1000.0; b0 = q; b1 = r; }
-    FBuf(p.oa).v[2 * i] = q16rz(a0); FBuf(p.oa).v[2 * i + 1] = q16rz(a1);
-    FBuf(p.ob).v[2 * i] = q16rz(b0); FBuf(p.ob).v[2 * i + 1] = q16rz(b1);
-    FBuf(p.ow).v[i] = q16rz(w);
+    if (p.force != 0 && uint(HBuf(p.fa).v[i]) != 0u) { precise float q = a0 + -1000.0, r = a1 + 1000.0; a0 = q; a1 = r; }
+    if (p.force != 0 && uint(HBuf(p.fb).v[i]) != 0u) { precise float q = b0 + -1000.0, r = b1 + 1000.0; b0 = q; b1 = r; }
+    UBuf(p.oa).v[i] = packHalf2x16(q16rz2(vec2(a0, a1)));
+    UBuf(p.ob).v[i] = packHalf2x16(q16rz2(vec2(b0, b1)));
+    HBuf(p.ow).v[i] = uint16_t(packHalf2x16(vec2(q16rz(w), 0.0)));
 }

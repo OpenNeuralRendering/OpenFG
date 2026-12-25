@@ -1,0 +1,87 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// InputMvecProcessing (ref/kernels/prev2curr.py input_mvec_processing), point samplers (samp 2), no offsets.
+// Out: mvec (H, W, 2) f32 (resource 0x20), packed depth (H, W) u32 (0x21) and its linear depth (linz.comp with near = 1,
+// depth_flag = 1) that interm_scatter reads.
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t depth, mv, taps, omv, odep, olz;   // taps: taps.comp's
+    int W, H, dW;
+    float mscx, mscy, dscale;
+    int inverted;
+    int dc, mc;   // depth / MV codes: 0 = the ingest's f32 copy (1 / 2 channels), < 0 = -(texels a row * 8 + kind): R32F / RG16F as copied, >= VIEW (imp_lz_v): views.glsl
+    int raw;      // 1 (f16 MVs, not the ingest's copy): omv = the RG16F MV itself, 4 bytes, for mv20
+} p;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U3Buf { uvec3 v[]; };
+// 1 / b correctly rounded, as frcp, from an estimate within 1 ulp (b normal, not above 2^125): one correction, rounded once, is
+// right for every mantissa but the last, whose result ends in 1 (exact integers, all 2^23)
+float rcp1(float b) {
+    precise float r = 1.0 / b;
+    r = pfma(pfma(-b, r, 1.0), r, r);
+    return uintBitsToFloat(floatBitsToUint(r) | uint((floatBitsToUint(b) & 0x7FFFFFu) == 0x7FFFFFu));
+}
+float lin(float d) {
+    precise float t = p.inverted != 0 ? d : 1.0 - d;
+    precise float r = rcp1(max(t, 1e-7)) * p.dscale;
+    return r;
+}
+
+// texel (x, y) of the depth / MVs, ds / ms texels a row
+float dep(uint x, uint y, uint ds) {
+#ifdef VIEWS_IN
+    if (p.dc >= VIEW) return view_texel(int(p.depth), p.dc & 255, int(x), int(y)).x;
+#endif
+    return AT(FBuf, p.depth, y * ds + x, 2);
+}
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= p.W || y >= p.H) return;
+    uvec3 tx = U3Buf(p.taps).v[x], ty = U3Buf(p.taps).v[p.W + y];
+    const uint ds = uint(p.dc != 0 ? -p.dc >> 3 : p.dW), ms = uint(p.mc != 0 ? -p.mc >> 3 : p.dW);
+    uint x0 = tx.x & 0xFFFFu, x2 = tx.y & 0xFFFFu, y0 = ty.x & 0xFFFFu, y2 = ty.y & 0xFFFFu;
+    float tl = dep(x0, y0, ds), tr = dep(x2, y0, ds);
+    float bl = dep(x0, y2, ds), br = dep(x2, y2, ds);
+    float c = dep(tx.x >> 16, ty.x >> 16, ds);
+    // the nearest of the five (the last of equals), as its offset
+    float Ltl = lin(tl), Ltr = lin(tr), Lbl = lin(bl), Lbr = lin(br), L = lin(c), best = c;
+    int ox = 0, oy = 0;
+    if (Ltl < L) best = tl, L = Ltl, ox = -1, oy = -1;
+    if (Ltr < L) best = tr, L = Ltr, ox = 1, oy = -1;
+    if (Lbl < L) best = bl, L = Lbl, ox = -1, oy = 1;
+    if (Lbr < L) best = br, ox = 1, oy = 1;
+
+    uint bits = floatBitsToUint(sat(best));
+    bool p29 = (bits & 0x20000000u) == 0u;
+    bool p32 = ox == 0 && oy == 0;
+    uint r28 = p29 ? 0x3FFFFFFEu : 0x3FFFFFFFu;
+    uint r29 = p32 ? 0x1FFFFFFFu : r28;
+    uint r31 = p32 ? 0x80000000u : 0x40000000u;
+    uint r32 = p29 ? 1u : 0x40000000u;
+    uint r33 = (p32 != p29) ? r31 : 0u;
+    uint r34 = oy > 0 ? 0x80000000u : 0u;
+    uint r35 = ox > 0 ? r32 : 0u;
+    uint key = r33 | r34 | r35 | (r29 & bits);
+    UBuf(p.odep).v[y * p.W + x] = key;
+    uint k5 = (key & ((key & 0x60000000u) == 0u ? 0x80000000u : 0x20000000u)) == 0u ? 0u : 0x20000000u;
+    AT(FBuf, p.olz, y * p.W + x, 2) = rcp1(fmaxn(uintBitsToFloat((key & 0x1FFFFFFFu) | k5), 1e-7));
+
+    uint mx_ = ox < 0 ? tx.y >> 16 : ox > 0 ? tx.z >> 16 : tx.z & 0xFFFFu, my_ = oy < 0 ? ty.y >> 16 : oy > 0 ? ty.z >> 16 : ty.z & 0xFFFFu;
+    uint mi = my_ * ms + mx_;
+#ifdef VIEWS_IN
+    vec2 mt = p.mc >= VIEW ? view_texel(int(p.mv), p.mc & 255, int(mx_), int(my_)).xy : vec2(0);
+    if (p.mc >= VIEW && p.raw != 0) { AT(UBuf, p.omv, y * p.W + x, 2) = packHalf2x16(mt); return; }
+#endif
+    if (p.raw != 0) { AT(UBuf, p.omv, y * p.W + x, 2) = AT(UBuf, p.mv, mi, 2); return; }
+    vec2 m;
+#ifdef VIEWS_IN
+    if (p.mc >= VIEW) m = mt;   // p.mv is no address then
+    else
+#endif
+    m = p.mc < 0 ? unpackHalf2x16(AT(UBuf, p.mv, mi, 2)) : AT(V2Buf, p.mv, mi, 3);
+    precise float mx = m.x * p.mscx, my = m.y * p.mscy;
+    FBuf(p.omv).v[2 * (y * p.W + x)] = mx;
+    FBuf(p.omv).v[2 * (y * p.W + x) + 1] = my;
+}

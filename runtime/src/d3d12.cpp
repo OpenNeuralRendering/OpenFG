@@ -13,12 +13,14 @@
 #include <devpkey.h>
 #pragma comment(lib, "cfgmgr32.lib")
 
+#include "fnv.hpp"
 #include "gpu.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 
 namespace ofg {
@@ -75,12 +77,6 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3
     x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     x.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
     return x;
-}
-
-uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    auto b = static_cast<const uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    return h;
 }
 
 std::string hex(uint64_t v) {
@@ -245,10 +241,12 @@ static void root_constants(const void* push, uint32_t size, uint32_t* rc) {
     rc[61] = 0;
 }
 
+D3dGpu::D3dGpu() = default;
+
 D3dGpu::~D3dGpu() {
     if (q_ && fence_ && (stuck_ || !wait_own())) return;   // our queue still holds work: everything it may read stays
     for (auto& g : grave_) g.second->Release();
-    release(qrb_), release(qh_), release(fence_), release(own_), release(ca_), release(q_), release(rs_);
+    release(heap_), release(qrb_), release(qh_), release(fence_), release(own_), release(ca_), release(q_), release(rs_);
     if (ext_) static_cast<IUnknown*>(ext_)->Release();
     release(dev_);
 }
@@ -389,10 +387,13 @@ void D3dGpu::bind(void* cl, uint32_t slot) {
     lab_[slot_].clear();
     bound_ = nullptr;
     dirty_ = false;
+    pend_.clear(), back_.clear();
+    rec_ = (rec_ + 1) % kViewRecs;
     cl_->SetComputeRootSignature(rs_);
 }
 
 void D3dGpu::unbind() {
+    views_done(), settle();
     if (cl_ && nquery_) cl_->ResolveQueryData(qh_, D3D12_QUERY_TYPE_TIMESTAMP, slot_ * kSlotQueries, nquery_, qrb_, uint64_t(slot_) * kSlotQueries * 8);
     cl_ = nullptr;
     bound_ = nullptr;
@@ -471,73 +472,295 @@ void D3dGpu::download(const Buffer& b, void* dst, uint64_t size, uint64_t off) {
     rb->Release();
 }
 
-void D3dGpu::copy_texture_to_buffer(const Img& img, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) {
-    auto* tex = static_cast<ID3D12Resource*>(img.res);
-    const uint32_t state = img.state;
-    auto* d = static_cast<ID3D12Resource*>(dst.res);
-    if (dirty_) barrier();
-    D3D12_RESOURCE_BARRIER bar[2] = {transition(d, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
-                                     transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_SOURCE)};
-    const UINT nb = state == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1 : 2;
-    cl_->ResourceBarrier(nb, bar);
+// D3D12_PLACED_SUBRESOURCE_FOOTPRINT of the w x h box of tex's subresource 0 in rows of `pitch` bytes
+static D3D12_TEXTURE_COPY_LOCATION placed(ID3D12Device* dev, ID3D12Resource* buf, ID3D12Resource* tex, uint32_t pitch, uint32_t w, uint32_t h) {
     D3D12_RESOURCE_DESC rd = tex->GetDesc();
     rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-    dev_->GetCopyableFootprints(&rd, 0, 1, off, &fp, nullptr, nullptr, nullptr);
-    fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
-    D3D12_TEXTURE_COPY_LOCATION to{d, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-    to.PlacedFootprint = fp;
-    D3D12_TEXTURE_COPY_LOCATION from{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    from.SubresourceIndex = 0;
-    D3D12_BOX box{0, 0, 0, w, h, 1};
-    cl_->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
-    for (auto& x : bar) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
-    cl_->ResourceBarrier(nb, bar);
-    if (prof_) stamp("copy_t2b");
+    D3D12_TEXTURE_COPY_LOCATION l{buf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dev->GetCopyableFootprints(&rd, 0, 1, 0, &l.PlacedFootprint, nullptr, nullptr, nullptr);
+    l.PlacedFootprint.Footprint.Width = w, l.PlacedFootprint.Footprint.Height = h, l.PlacedFootprint.Footprint.RowPitch = pitch;
+    return l;
+}
+static D3D12_TEXTURE_COPY_LOCATION sub0(ID3D12Resource* tex) {
+    D3D12_TEXTURE_COPY_LOCATION l{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    l.SubresourceIndex = 0;
+    return l;
+}
+static D3D12_RESOURCE_BARRIER undo(D3D12_RESOURCE_BARRIER x) {
+    std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    return x;
+}
+
+void D3dGpu::copy_textures_to_buffers(const std::vector<TexCopy>& cs) {
+    std::vector<D3D12_RESOURCE_BARRIER> bar;
+    for (const TexCopy& c : cs) {
+        auto* tex = static_cast<ID3D12Resource*>(c.tex.res);
+        bar.push_back(transition(static_cast<ID3D12Resource*>(c.dst->res), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+        if (c.tex.state != D3D12_RESOURCE_STATE_COPY_SOURCE &&
+            std::none_of(bar.begin(), bar.end(), [&](auto& x) { return x.Transition.pResource == tex; }))   // one texture may be two inputs
+            bar.push_back(transition(tex, D3D12_RESOURCE_STATES(c.tex.state), D3D12_RESOURCE_STATE_COPY_SOURCE));
+    }
+    for (auto& x : bar) pend(x);
+    settle();
+    for (const TexCopy& c : cs) {
+        auto* tex = static_cast<ID3D12Resource*>(c.tex.res);
+        const D3D12_TEXTURE_COPY_LOCATION to = placed(dev_, static_cast<ID3D12Resource*>(c.dst->res), tex, c.pitch, c.w, c.h), from = sub0(tex);
+        const D3D12_BOX box{0, 0, 0, c.w, c.h, 1};
+        cl_->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    }
+    for (auto& x : bar) pend(undo(x));
+    if (prof_) settle(), stamp("copy_t2b");
 }
 
 void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& img, uint32_t w, uint32_t h) {
     auto* tex = static_cast<ID3D12Resource*>(img.res);
-    const uint32_t state = img.state;
     auto* s = static_cast<ID3D12Resource*>(src.res);
-    if (dirty_) barrier();
-    D3D12_RESOURCE_BARRIER bar[2] = {transition(s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                     transition(tex, D3D12_RESOURCE_STATES(state), D3D12_RESOURCE_STATE_COPY_DEST)};
-    const UINT nb = state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2;
-    cl_->ResourceBarrier(nb, bar);
-    D3D12_RESOURCE_DESC rd = tex->GetDesc();
-    rd.Alignment = 0;   // GetCopyableFootprints refuses USE_TIGHT_ALIGNMENT with an alignment
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-    dev_->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
-    fp.Footprint.Width = w, fp.Footprint.Height = h, fp.Footprint.RowPitch = pitch;
-    D3D12_TEXTURE_COPY_LOCATION from{s, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-    from.PlacedFootprint = fp;
-    D3D12_TEXTURE_COPY_LOCATION to{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-    to.SubresourceIndex = 0;
-    D3D12_BOX box{0, 0, 0, w, h, 1};
+    const D3D12_RESOURCE_BARRIER bar[2] = {transition(s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                           transition(tex, D3D12_RESOURCE_STATES(img.state), D3D12_RESOURCE_STATE_COPY_DEST)};
+    const int nb = img.state == D3D12_RESOURCE_STATE_COPY_DEST ? 1 : 2;
+    for (int i = 0; i < nb; ++i) pend(bar[i]);
+    settle();
+    const D3D12_TEXTURE_COPY_LOCATION from = placed(dev_, s, tex, pitch, w, h), to = sub0(tex);
+    const D3D12_BOX box{0, 0, 0, w, h, 1};
     cl_->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
-    for (auto& t : bar) std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
-    cl_->ResourceBarrier(nb, bar);
-    if (prof_) stamp("copy_b2t");
+    for (int i = 0; i < nb; ++i) pend(undo(bar[i]));
+    if (prof_) settle(), stamp("copy_b2t");
 }
 
-std::vector<uint8_t> D3dGpu::elf_of(const std::filesystem::path& spv_path, uint32_t subgroup) {
+// The ELFs read set 0 at the low 32 bits in its user data entry with the high bits of their own code address, 32 bytes a
+// view: the convention of the driver's own descriptor tables, so a shader-visible heap fits (as OpenSR's D3dGpu::init_views,
+// OpenRR's D3dDevice::init). Not bound with SetDescriptorHeaps: the game's list keeps its own heaps.
+std::string D3dGpu::init_views(const std::filesystem::path& check_spv) {
+    if (dev_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) != 32) return "the descriptor size is not 32 bytes";
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kViewRecs * kViews, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap* h = nullptr;
+    if (FAILED(dev_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&h)))) return "CreateDescriptorHeap failed";
+    const uint64_t cpu = h->GetCPUDescriptorHandleForHeapStart().ptr;
+    // under ReShade's add-on hooks the handles are its own, not the heap's memory and address
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(cpu), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+        !(mi.Protect & (PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_NOCACHE))) {
+        h->Release();
+        return "the descriptor heap is not CPU memory (a layer wraps the device)";
+    }
+    heap_ = h, heap_cpu_ = cpu, heap_gpu_ = h->GetGPUDescriptorHandleForHeapStart().ptr;
+    // the check depends on the driver, not on the context: once per adapter in the process
+    static std::mutex m;
+    static std::map<uint64_t, std::string> verdicts;
+    uint64_t key;
+    memcpy(&key, luid_, 8);
+    std::lock_guard<std::mutex> l(m);
+    auto it = verdicts.find(key);
+    if (it == verdicts.end()) {
+        std::string why;
+        try {
+            views_check(check_spv);
+        } catch (const std::exception& e) {
+            if (stuck_ || FAILED(dev_->GetDeviceRemovedReason())) throw;
+            why = e.what();
+        }
+        it = verdicts.emplace(key, why).first;
+    }
+    return it->second;
+}
+
+// a transition for the next barrier call; one of the same resource still waiting there is taken further (nothing was recorded
+// between the two)
+void D3dGpu::pend(const D3D12_RESOURCE_BARRIER& b) {
+    auto it = std::find_if(pend_.begin(), pend_.end(), [&](auto& x) { return x.Transition.pResource == b.Transition.pResource; });
+    if (it == pend_.end()) return void(pend_.push_back(b));
+    it->Transition.StateAfter = b.Transition.StateAfter;
+    if (it->Transition.StateAfter == it->Transition.StateBefore) pend_.erase(it);
+}
+
+void D3dGpu::move(const Img& img, uint32_t want) {
+    auto* tex = static_cast<ID3D12Resource*>(img.res);
+    if (std::any_of(back_.begin(), back_.end(), [&](auto& x) { return x.Transition.pResource == tex; })) return;
+    const D3D12_RESOURCE_BARRIER b = transition(tex, D3D12_RESOURCE_STATES(img.state), D3D12_RESOURCE_STATES(want));
+    pend(b);
+    back_.push_back(undo(b));
+}
+
+void D3dGpu::view_in(const Img& img, uint32_t i, uint32_t fmt) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.Format = DXGI_FORMAT(fmt);
+    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Texture2D.MipLevels = 1;
+    dev_->CreateShaderResourceView(static_cast<ID3D12Resource*>(img.res), &d, {size_t(heap_cpu_ + (uint64_t(rec_) * kViews + i) * 32)});
+    if (!(img.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) move(img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+void D3dGpu::view_out(const Img& img, uint32_t i, uint32_t fmt) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+    d.Format = DXGI_FORMAT(fmt);
+    d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    dev_->CreateUnorderedAccessView(static_cast<ID3D12Resource*>(img.res), nullptr, &d, {size_t(heap_cpu_ + (uint64_t(rec_) * kViews + kViewIn + i) * 32)});
+    if (img.state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) move(img, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
+void D3dGpu::views_done() {
+    for (auto& x : back_) pend(x);
+    back_.clear();
+}
+
+void D3dGpu::settle() {
+    if (dirty_) return barrier();
+    if (cl_ && !pend_.empty()) cl_->ResourceBarrier(UINT(pend_.size()), pend_.data());
+    pend_.clear();
+}
+
+// Known texels through each kind of view, all the unorm codes, and back through the UAVs (views_check_v.comp)
+void D3dGpu::views_check(const std::filesystem::path& check_spv) {
+    constexpr UINT W = 64, H = 16, N = W * H, P = 512, KIN = 5, KOUT = 3;
+    static constexpr DXGI_FORMAT fm[KIN] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT};
+    static constexpr UINT bytes[KIN] = {4, 4, 8, 4, 4};
+    std::vector<uint32_t> in[KIN], want(N * 15);
+    for (UINT k = 0; k < KIN; ++k) in[k].resize(size_t(N) * bytes[k] / 4);
+    auto bits = [](float f) { uint32_t u; memcpy(&u, &f, 4); return u; };
+    auto half = [&](uint32_t h) {
+        const uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 31, m = h & 1023;
+        return e ? s | ((e + 112u) << 23) | (m << 13) : s | bits(float(m) / 16777216.f);
+    };
+    auto rnd16 = [](uint32_t i) { const uint32_t h = (i * 2654435761u) >> 13 & 0xffffu; return (h & 0x7c00u) == 0x7c00u ? h & 0xbfffu : h; };   // no inf / NaN
+    for (UINT i = 0; i < N; ++i) {
+        uint32_t* w = &want[size_t(i) * 15];
+        const uint32_t a[4] = {i & 255, (i * 7 + 3) & 255, (255 - i) & 255, (i * 13 + 5) & 255}, b[4] = {i, 1023 - i, (i * 5 + 1) & 1023, i & 3};
+        in[0][i] = a[0] | a[1] << 8 | a[2] << 16 | a[3] << 24;
+        in[1][i] = b[0] | b[1] << 10 | b[2] << 20 | b[3] << 30;
+        for (int c = 0; c < 4; ++c) w[c] = bits(float(a[c]) / 255.f), w[4 + c] = bits(float(b[c]) / (c < 3 ? 1023.f : 3.f));
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t h = i * 4 + c < 8 ? i * 4 + c + 1 : rnd16(i * 4 + c);
+            in[2][i * 2 + c / 2] |= h << (c % 2 * 16), w[8 + c] = half(h);
+        }
+        in[3][i] = w[12] = i < 4 ? 0u : (i * 2654435761u) & 0xbf7fffffu;
+        const uint32_t m[2] = {rnd16(i * 2 + 9001), rnd16(i * 2 + 9002)};
+        in[4][i] = m[0] | m[1] << 16, w[13] = half(m[0]), w[14] = half(m[1]);
+    }
+    Kernel k = load(check_spv);
+    std::vector<ID3D12Resource*> own;
+    Buffer got = create(uint64_t(N) * 60);
+    auto done = [&] {
+        if (stuck_) return;
+        for (auto* r : own) r->Release();
+        destroy(got), destroy(k);
+    };
+    try {
+        ID3D12Resource* t[KIN + KOUT];
+        for (UINT i = 0; i < KIN + KOUT; ++i) {
+            D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+            D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, fm[i % KIN], {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                   i < KIN ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+            check(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&t[i])), "views check texture");
+            own.push_back(t[i]);
+        }
+        ID3D12Resource *up = buffer(dev_, uint64_t(P) * H * KIN, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        own.push_back(up);
+        ID3D12Resource *rb = buffer(dev_, uint64_t(P) * H * KOUT, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        own.push_back(rb);
+        uint8_t* mp = nullptr;
+        check(up->Map(0, nullptr, reinterpret_cast<void**>(&mp)), "Map");
+        for (UINT i = 0; i < KIN; ++i)
+            for (UINT y = 0; y < H; ++y) memcpy(mp + (i * H + y) * P, reinterpret_cast<uint8_t*>(in[i].data()) + size_t(y) * W * bytes[i], size_t(W) * bytes[i]);
+        up->Unmap(0, nullptr);
+        auto foot = [&](ID3D12Resource* r, UINT i) {
+            D3D12_TEXTURE_COPY_LOCATION l{r, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            l.PlacedFootprint = {UINT64(P) * H * i, {fm[i], W, H, 1, P}};
+            return l;
+        };
+        begin_own();
+        for (UINT i = 0; i < KIN; ++i) {
+            const D3D12_TEXTURE_COPY_LOCATION to = sub0(t[i]), from = foot(up, i);
+            own_->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            view_in({t[i], D3D12_RESOURCE_STATE_COPY_DEST}, i, fm[i]);
+        }
+        for (UINT i = 0; i < KOUT; ++i) view_out({t[KIN + i], D3D12_RESOURCE_STATE_COPY_DEST}, i, fm[i]);
+        const struct { uint64_t dst; int w; } p{got.addr, int(W)};
+        dispatch(k, &p, 12, W / 16, H / 16);
+        views_done();
+        for (UINT i = 0; i < KOUT; ++i) pend(transition(t[KIN + i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        settle();
+        for (UINT i = 0; i < KOUT; ++i) {
+            const D3D12_TEXTURE_COPY_LOCATION to = foot(rb, i), from = sub0(t[KIN + i]);
+            own_->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+        submit_own();
+        std::vector<uint32_t> g(want.size());
+        download(got, g.data(), g.size() * 4);
+        if (g != want) {
+            const size_t at = std::mismatch(g.begin(), g.end(), want.begin()).first - g.begin();
+            char m[96];
+            snprintf(m, sizeof m, "view texel %zu value %zu read %08x, not %08x", at / 15, at % 15, g[at], want[at]);
+            throw std::runtime_error(m);
+        }
+        check(rb->Map(0, nullptr, reinterpret_cast<void**>(&mp)), "Map");
+        bool same = true;
+        for (UINT i = 0; i < KOUT; ++i)
+            for (UINT y = 0; y < H; ++y) same &= !memcmp(mp + (i * H + y) * P, reinterpret_cast<uint8_t*>(in[i].data()) + size_t(y) * W * bytes[i], size_t(W) * bytes[i]);
+        const D3D12_RANGE none{};
+        rb->Unmap(0, &none);
+        if (!same) throw std::runtime_error("a store through a view changed the bits");
+    } catch (...) {
+        done();
+        throw;
+    }
+    done();
+}
+
+bool D3dGpu::cached(const std::filesystem::path& spv_path, uint32_t subgroup, std::filesystem::path& file, std::vector<uint8_t>& elf) const {
     std::ifstream f(spv_path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + text(spv_path));
     std::vector<char> spv((std::istreambuf_iterator<char>(f)), {});
     uint64_t key = fnv(spv.data(), spv.size(), fnv(&subgroup, 4));
+    if (cache_.empty()) return false;
+    file = std::filesystem::path(cache_) / (spv_path.stem().string() + "-" + hex(key) + ".elf");
+    std::ifstream c(file, std::ios::binary);
+    std::vector<uint8_t> d((std::istreambuf_iterator<char>(c)), {});
+    uint64_t h = 0;
+    if (d.size() <= 16 || memcmp(d.data(), kCacheMagic, 8) || (memcpy(&h, d.data() + 8, 8), h != fnv(d.data() + 16, d.size() - 16))) return false;
+    elf.assign(d.begin() + 16, d.end());
+    return true;
+}
+
+void D3dGpu::precompile(std::vector<std::filesystem::path> spvs) {
+    std::erase_if(spvs, [this](const std::filesystem::path& p) {
+        std::filesystem::path file;
+        std::vector<uint8_t> elf;
+        std::error_code ec;
+        return !std::filesystem::exists(p, ec) || cached(p, 0, file, elf);
+    });
+    if (spvs.empty()) return;
+    compiler();
+    std::sort(spvs.begin(), spvs.end(), [](const auto& a, const auto& b) { return std::filesystem::file_size(a) > std::filesystem::file_size(b); });
+    auto todo = std::make_shared<const std::vector<std::filesystem::path>>(std::move(spvs));
+    auto next = std::make_shared<std::atomic<size_t>>(0);
+    for (int t = 0; t < 4; ++t)
+        warm_.emplace_back([this, todo, next](std::stop_token stop) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            for (size_t i; !stop.stop_requested() && (i = (*next)++) < todo->size();)
+                try {
+                    auto elf = elf_of((*todo)[i], 0);
+                    std::lock_guard l(made_m_);
+                    made_[(*todo)[i]] = std::move(elf);
+                } catch (const std::exception&) {   // load() meets it again and tells
+                }
+        });
+}
+
+void D3dGpu::precompiled() {
+    for (auto& t : warm_) t.join();
+    warm_.clear();
+}
+
+std::vector<uint8_t> D3dGpu::elf_of(const std::filesystem::path& spv_path, uint32_t subgroup) {
     std::filesystem::path file;
-    if (!cache_.empty()) {
-        file = std::filesystem::path(cache_) / (spv_path.stem().string() + "-" + hex(key) + ".elf");
-        std::ifstream c(file, std::ios::binary);
-        std::vector<uint8_t> d((std::istreambuf_iterator<char>(c)), {});
-        uint64_t h = 0;
-        if (d.size() > 16 && !memcmp(d.data(), kCacheMagic, 8) && (memcpy(&h, d.data() + 8, 8), h == fnv(d.data() + 16, d.size() - 16))) {
-            ++hits_;
-            return std::vector<uint8_t>(d.begin() + 16, d.end());
-        }
+    std::vector<uint8_t> elf;
+    if (cached(spv_path, subgroup, file, elf)) {
+        ++hits_;
+        return elf;
     }
-    std::vector<uint8_t> elf = compiler()->pipeline_elf(spv_path, subgroup);
+    elf = compiler()->pipeline_elf(spv_path, subgroup);
     if (elf.empty()) throw std::runtime_error("the Vulkan driver gave no pipeline ELF for " + text(spv_path));
     ++misses_;
     if (!file.empty()) {
@@ -600,7 +823,12 @@ bool D3dGpu::fill_check(const std::filesystem::path& fill32_spv, bool desc) {
 }
 
 Kernel D3dGpu::load_elf(const std::filesystem::path& spv_path, uint32_t subgroup, bool desc) {
-    std::vector<uint8_t> elf = elf_of(spv_path, subgroup);
+    std::vector<uint8_t> elf;
+    {
+        std::lock_guard l(made_m_);
+        if (auto n = made_.extract(spv_path)) elf = std::move(n.mapped());
+    }
+    if (elf.empty()) elf = elf_of(spv_path, subgroup);
     if (!mach_ && elf.size() > 0x34 && !memcmp(elf.data(), "\x7f" "ELF", 4)) mach_ = elf[0x30];
     std::vector<uint8_t> patched;
     try {
@@ -638,10 +866,11 @@ void D3dGpu::destroy(Kernel& k) {
 
 void D3dGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (!cl_) throw std::runtime_error("D3dGpu: recording outside bind()");
-    if (dirty_) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
+    settle();   // every dispatch sees the previous ones (the chain is a strict sequence)
     if (bound_ != &k) cl_->SetPipelineState(static_cast<ID3D12PipelineState*>(k.pso)), bound_ = &k;
     uint32_t rc[kRootDwords];
     root_constants(push, push_size, rc);
+    rc[61] = heap_ ? uint32_t(heap_gpu_ + uint64_t(rec_) * kViews * 32) : 0;   // set 0 of the *_v kernels
     cl_->SetComputeRoot32BitConstants(0, kRootDwords, rc, 0);
     if (gx && gy && gz) cl_->Dispatch(gx, gy, gz);
     dirty_ = true;
@@ -652,8 +881,9 @@ void D3dGpu::barrier() {
     if (!cl_) return;
     D3D12_RESOURCE_BARRIER u{};
     u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    cl_->ResourceBarrier(1, &u);
+    pend_.insert(pend_.begin(), u);
     dirty_ = false;
+    settle();
 }
 
 void D3dGpu::stamp(const char* label) {

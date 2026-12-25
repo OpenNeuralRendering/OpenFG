@@ -6,7 +6,7 @@ O OpenFG roda o DLSS Frame Generation (DLSS-G) da NVIDIA em placas AMD Radeon RX
 zero. É o runtime de geração de quadros do projeto OpenNR: quando um jogo liga o DLSS Frame Generation, o OptiScaler
 entrega os quadros ao OpenFG. Placas RX 7000 e gráficos integrados RDNA3 / RDNA 3.5 são experimentais.
 
-**Estado:** 0.1.3, lançado em 23/12/2026. O Linux pelo Proton é experimental.
+**Estado:** 0.1.4, lançado em 24/12/2026. O Linux pelo Proton é experimental.
 
 Copyright (c) 2026 OpenNR. Licença: GPL-3.0-or-later (veja [Licença](#licença)).
 

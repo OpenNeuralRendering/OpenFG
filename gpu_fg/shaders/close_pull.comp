@@ -1,0 +1,72 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Prev2CurrUnpackPull, closing part and pull levels 1 to 4 in one pass (ref/kernels/prev2curr.py _comb + _pulled): 3x3
+// closing (dilate then erode, outside = 0) of bit1 over the 5x5 window, flags (bit0 = region to fill, bit1 = weight 1)
+// and the level-0 sums S = (PX w0, PY w0, w0); then level k: S' = 2x2 sum (a00 + a10) + (a01 + a11), zeros outside,
+// pulled = (Sx / max(1e-12, Sw), Sy / max(1e-12, Sw), Sw / 4^k) as f16 RNE. The sums of the 16x16 tile stay in shared
+// memory: level 4 is one texel of it.
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P { uint64_t bits, p2c, flags, L1, L2, L3, L4; int W, H; } p;
+
+shared uint row[20];         // bit1 of the tile and 2 pixels around, pixel x - 2 of the tile in bit x
+shared float S[3][340];      // levels 0 to 3 (16x16, 8x8, 4x4, 2x2) one after the other
+const uint AT0[5] = uint[5](0u, 256u, 320u, 336u, 340u);
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
+    uint li = gl_LocalInvocationIndex;
+    if (li < 20u) row[li] = 0u;
+    barrier();
+    int ox = int(gl_WorkGroupID.x) * 16 - 2, oy = int(gl_WorkGroupID.y) * 16 - 2;
+    for (int i = int(li); i < 400; i += 256) {
+        int X = ox + i % 20, Y = oy + i / 20;
+        if (X >= 0 && Y >= 0 && X < p.W && Y < p.H && (uint(AT(HBuf, p.bits, Y * p.W + X, 1)) & 2u) != 0u) atomicOr(row[i / 20], 1u << (i % 20));
+    }
+    barrier();
+    bool in_ = x < p.W && y < p.H;
+    int i = y * p.W + x;
+    vec3 s = vec3(0.0);
+    if (in_) {
+        uint h[5];
+        for (int j = 0; j < 5; ++j) { uint r = row[ly + j] >> lx; h[j] = r | (r >> 1) | (r >> 2); }   // bit k: any of the 3 around x - 1 + k
+        bool closed = ((h[0] | h[1] | h[2]) & (h[1] | h[2] | h[3]) & (h[2] | h[3] | h[4]) & 7u) == 7u;
+        bool bit0 = (uint(AT(HBuf, p.bits, i, 1)) & 1u) != 0u;
+        float w0 = (bit0 && !closed) ? 1.0 : 0.0;
+        AT(HBuf, p.flags, i, 1) = uint16_t(((bit0 && !closed) ? 2u : 0u) | (closed ? 1u : 0u));
+        vec2 v = unpackHalf2x16(AT(UBuf, p.p2c, i, 2));
+        precise float sx = v.x * w0, sy = v.y * w0;
+        s = vec3(sx, sy, w0);
+    }
+    [[unroll]] for (int c = 0; c < 3; ++c) S[c][li] = s[c];
+    int w = p.W;
+    float n = 1.0;
+    [[unroll]] for (int k = 1; k <= 4; ++k) {
+        barrier();
+        int m = 16 >> k;
+        w = (w + 1) / 2;
+        n *= 4.0;
+        if (int(li) < m * m) {
+            int cx = int(li) & (m - 1), cy = int(li) / m;
+            uint a = AT0[k - 1] + uint(4 * m * cy + 2 * cx);
+            [[unroll]] for (int c = 0; c < 3; ++c) {
+                precise float l = S[c][a] + S[c][a + 1u], r = S[c][a + 2u * uint(m)] + S[c][a + 2u * uint(m) + 1u];
+                precise float t = l + r;
+                s[c] = t;
+            }
+            if (k < 4) [[unroll]] for (int c = 0; c < 3; ++c) S[c][AT0[k] + li] = s[c];
+            int gx = int(gl_WorkGroupID.x) * m + cx, gy = int(gl_WorkGroupID.y) * m + cy;
+            if (gx < w && gy < (p.H + (1 << k) - 1) >> k) {
+                float den = max(1e-12, s.z);
+                uint o = 3u * uint(gy * w + gx);
+                uint64_t L = k == 1 ? p.L1 : k == 2 ? p.L2 : k == 3 ? p.L3 : p.L4;
+                AT(HBuf, L, o, 1) = uint16_t(f16_rn_bits(fdiv(s.x, den)));
+                AT(HBuf, L, o + 1u, 1) = uint16_t(f16_rn_bits(fdiv(s.y, den)));
+                AT(HBuf, L, o + 2u, 1) = uint16_t(f16_rn_bits(fdiv(s.z, n)));
+            }
+        }
+    }
+}

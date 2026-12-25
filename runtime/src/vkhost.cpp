@@ -720,16 +720,23 @@ void VkHostGpu::stamp(const char* label) {
         p_->CmdWriteTimestamp(p_->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p_->qp, slot_ * kSlotQueries + nquery_++), lab_[slot_].push_back(label);
 }
 
-void VkHostGpu::copy_texture_to_buffer(const Img& t, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) {
+void VkHostGpu::copy_textures_to_buffers(const std::vector<TexCopy>& cs) {
     Impl& m = *p_;
     if (!m.cb) throw std::runtime_error("VkHostGpu: recording outside bind()");
-    Impl::layout_ok(t);
+    for (const TexCopy& c : cs) Impl::layout_ok(c.tex);
+    auto images = [&](bool back) {   // one texture may be two inputs
+        for (size_t i = 0; i < cs.size(); ++i)
+            if (std::none_of(cs.begin(), cs.begin() + i, [&](const TexCopy& c) { return c.tex.res == cs[i].tex.res; }))
+                m.image(cs[i].tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back);
+    };
     m.full_barrier();
-    m.image(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
-    const VkImageLayout lay = VkImageLayout(t.state) == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    const VkBufferImageCopy r = Impl::region(t, off, pitch, w, h);
-    m.CmdCopyImageToBuffer(m.cb, VkImage(t.res), lay, VkBuffer(dst.res), 1, &r);
-    m.image(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, true);
+    images(false);
+    for (const TexCopy& c : cs) {
+        const VkImageLayout lay = VkImageLayout(c.tex.state) == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        const VkBufferImageCopy r = Impl::region(c.tex, 0, c.pitch, c.w, c.h);
+        m.CmdCopyImageToBuffer(m.cb, VkImage(c.tex.res), lay, VkBuffer(c.dst->res), 1, &r);
+    }
+    images(true);
     m.full_barrier();
     if (prof_) stamp("copy_t2b");
 }

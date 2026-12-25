@@ -31,7 +31,7 @@ common_cxx=(
     -std=c++20 -O2 -fno-strict-aliasing -DNDEBUG
     -DOPENFG_STATIC -DOPENFG_LAZY_VK
     -DOPENFG_BUILD_STAMP="\"$stamp\""
-    -I"$vk_inc" -Iruntime/include -Iruntime/src -Iruntime/shaders -Iasi/src
+    -I"$vk_inc" -Iruntime/include -Iruntime/src -Iruntime/shaders -Iasi/src -I"$out"
 )
 
 echo "[2/4] Compiling OpenFG core runtime & OptiScaler v3 plugin sources (jobs=$jobs)..."

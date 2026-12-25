@@ -12,6 +12,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_atomic_int64 : require
 #extension GL_EXT_spirv_intrinsics : require
+#if defined(VIEWS_IN) || defined(VIEW_OUT)
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FBuf { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer UBuf { uint v[]; };
@@ -116,6 +119,9 @@ uint f16_rz_bits(float x) {
     if (ex >= -14) return s | (uint(ex + 15) << 10) | (m >> 13);
     return s | uint(floor(abs(x) * 16777216.0));
 }
+// f16 to nearest even, two values (x in the low half). The driver folds a product and its conversion into one v_fma_mixlo_f16,
+// rounded once; f16_rn_bits rounds the f32 product: the max (nothing else changes) keeps the two apart
+uint f16pk(vec2 v) { return packFloat2x16(f16vec2(nmax_(v.x, -F32_MAX), nmax_(v.y, -F32_MAX))); }
 float h2f(uint h) { return unpackHalf2x16(h).x; }
 // f16 'rz' as f32. The driver lowers packHalf2x16 to v_cvt_pk_rtz_f16_f32 (round toward zero, f16 denormals kept,
 // overflow to the largest finite, inf kept): the same values as f16_rz_bits for every non-NaN f32 (all exponents and
@@ -215,6 +221,19 @@ float sigmoid_diff(float a, float b) {
     float e = exp2(d);
     precise float e1 = e + 1.0;
     return fdiv(a > b ? 1.0 : e, e1);
+}
+
+// sigmoid_diff with e / e1 from the correctly rounded y = 1 / e1 (the driver's; tools/check_rcp.py) and one correction of e y
+// (Markstein: correctly rounded too); e below 2^-126 is 0 in both
+float sigmoid_diffn(float a, float b) {
+    precise float d = abs(a - b) * -1.44269502;
+    float e = exp2(d);
+    precise float e1 = e + 1.0;
+    precise float y = 1.0 / e1;
+    float n = a > b ? 1.0 : e;
+    precise float q = n * y;
+    float r = pfma(-q, e1, n);
+    return pfma(r, y, q);
 }
 
 // ---- fast paths (2026-11-13, item 3 of FASE7): same bits as the functions above, without f64 or scalar loads
@@ -331,6 +350,24 @@ void coord8(float u, int W, out int x0, out float a) {
     x0 = int(clamp(xi, -int64_t(1 << 30), int64_t(1 << 30)));
     a = float(r) * (1.0 / 256.0);
 }
+// coord8 of both axes. For |u| < 4, W <= 4096: u W 256 + 1.5 2^23 has ulp 1 and one rounding, so the fma's bits are
+// round-half-even(u W 256) (|u W 256| < 2^22). Where coord8 gives (x0, a = 1) this gives (x0 + 1, 0), the same bilinear.
+// Not finite: (0, 0), as sample_tex
+int round8(float u, int W) { return floatBitsToInt(pfma(u, float(W * 256), 12582912.0)) - (0x4B400000 + 128); }
+void coord2(float u, float v, int W, int H, out int x0, out int y0, out float a, out float b) {
+    if (abs(u) < 4.0 && abs(v) < 4.0 && W <= 4096 && H <= 4096) {
+        int X = round8(u, W), Y = round8(v, H);
+        x0 = X >> 8, y0 = Y >> 8;
+        a = float(X & 255) * (1.0 / 256.0), b = float(Y & 255) * (1.0 / 256.0);
+        return;
+    }
+    if (!(isfin(u) && isfin(v))) { u = 0.0; v = 0.0; }
+    coord8(u, W, x0, a);
+    coord8(v, H, y0, b);
+}
+#if defined(VIEWS_IN) || defined(VIEW_OUT)
+#include "views.glsl"
+#endif
 // c < 0: packed (runtime): -c = stride in texels * 8 + kind. Kind 1 / 2: an 8-bit RGBA / BGRA texture as copied,
 // decoded as the runtime's ingest does (k / 255 by IEEE division), so the same values as its f32 copy. Kind 3: f16
 // RGBA (state that only ever holds f16 values: the same values as f32). Kind 4 / 5: an R32F / RG16F texture as copied
@@ -347,29 +384,58 @@ vec4 ld8(Img t, int x, int y) {
     vec4 v = vec4(div255(w & 255u), div255((w >> 8) & 255u), div255((w >> 16) & 255u), div255(w >> 24));
     return ((-t.c) & 7) == 2 ? v.zyxw : v;
 }
+uint u1at(uint64_t t, int i) { return AT(UBuf, t, i, 2); }   // for precise sums, as h2at
+// an 8-bit RGBA (kind 1) / BGRA (2) word as the f16 'rz' values of k / 255: k * f32(1 / 255) cut to f16's 10 bits, the same
+// for all 256 k (tools/check_div255_rz.py; 1 / 255 is a normal f16)
+vec4 un8q(uint w, uint kind) {
+    if (kind == 2u) w = (w & 0xFF00FF00u) | ((w >> 16) & 255u) | ((w & 255u) << 16);
+    precise vec4 v = vec4(float(w & 255u), float((w >> 8) & 255u), float((w >> 16) & 255u), float(w >> 24)) * uintBitsToFloat(0x3B808081u);
+    return uintBitsToFloat(floatBitsToUint(v) & 0xFFFFE000u);
+}
 vec4 ldv(Img t, int x, int y) {
 #ifdef LDV_FAST   // blend_lite of preset C: the state is always f16 RGBA with stride W (c_st = -(W * 8 + 3))
+#ifdef STATE8     // the state of the last two frames in 8 bits, alpha 255 = UI
+    if (t.c == -1) { uint w = AT(UBuf, t.a, uint(y) * uint(t.w) + uint(x), 2); return vec4(un8q(w, 1u).rgb, float(w >> 31)); }
+#endif
     if (t.c == -3) { uvec2 h = AT(H4Buf, t.a, uint(y) * uint(t.w) + uint(x), 3); return vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y)); }
 #endif
+#ifdef LOW_RAW   // blend_lite_raw: low0 / low1 are 8-bit copies; as f16 'rz', what the f16 state holds of them
+    if (t.c < 0) {
+        uint k = uint(-t.c), o = uint(y) * (k >> 3) + uint(x);
+        if ((k & 7u) == 3u) { uvec2 h = AT(H4Buf, t.a, o, 3); return vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y)); }
+        return un8q(AT(UBuf, t.a, o, 2), k & 7u);
+    }
+#endif
     if (t.c < 0) return ld8(t, x, y);
+#ifdef VIEWS_IN
+    if (t.c >= VIEW) return view_texel(int(t.a), t.c & 255, x, y);
+#endif
     uint i = uint(y) * uint(t.w) + uint(x);
     if (t.c == 4) return AT(V4Buf, t.a, i, 4);
     if (t.c == 2) return vec4(AT(V2Buf, t.a, i, 3), 0.0, 1.0);
     return ld(t, x, y);
 }
 vec4 bilin_at(Img t, int x0, int y0, float a, float b);
+// loads for precise sums: glslang takes a buffer read in a precise expression for the object of every write through that buffer
+// type and makes what is written precise too; through a function it does not
+vec2 h2at(uint64_t t, int i) { return unpackHalf2x16(AT(UBuf, t, i, 2)); }
+// texel i of 0x20 (imp_lz.comp): f32, or with k = (scale x, scale y, 1) the game's RG16F MV, scaled here
+vec2 mv20(uint64_t a, vec3 k, int i) {
+    if (k.z == 0.0) return AT(V2Buf, a, i, 3);
+    precise vec2 v = h2at(a, i) * k.xy;
+    return v;
+}
 // sample_tex, same bits
 vec4 sample_fast(Img t, float u, float v, int filt) {
-    if (!(isfin(u) && isfin(v))) { u = 0.0; v = 0.0; }
     if (filt == 1) {
+        if (!(isfin(u) && isfin(v))) { u = 0.0; v = 0.0; }
         int xi = clamp(floor_mul(u, t.w), 0, t.w - 1);
         int yi = clamp(floor_mul(v, t.h), 0, t.h - 1);
         return ldv(t, xi, yi);
     }
     int x0, y0;
     float a, b;
-    coord8(u, t.w, x0, a);
-    coord8(v, t.h, y0, b);
+    coord2(u, v, t.w, t.h, x0, y0, a, b);
     return bilin_at(t, x0, y0, a, b);
 }
 // the bilinear of sample_fast from its tap (x0, y0) and 8-bit weights (a, b)
@@ -391,6 +457,37 @@ vec4 bilin_at(Img t, int x0, int y0, float a, float b) {
         r[i] = s;
     }
     return vec4(q16rz2(r.xy), q16rz2(r.zw));
+}
+// as h2at
+f16vec4 h4at(uint64_t t, uint o) { uvec2 q = AT(H4Buf, t, o, 0); return f16vec4(unpackFloat2x16(q.x), unpackFloat2x16(q.y)); }
+// sample_fast of a full-size f16 RGBA state: the taps as fma operands (w t + 0 is w t rounded once), and the alpha (the UI mask,
+// 0 or 1 a pixel) summed only where a tap has it
+vec4 sample_h4(uint64_t st, int W, int H, float u, float v) {
+    int x0, y0;
+    float a, b;
+    coord2(u, v, W, H, x0, y0, a, b);
+    uint o = (uint(clamp(y0, 0, H - 1)) * uint(W) + uint(clamp(x0, 0, W - 1))) << 3;
+    uint dx = uint(x0) < uint(W - 1) ? 8u : 0u, dy = uint(y0) < uint(H - 1) ? uint(W) << 3 : 0u;
+    f16vec4 t0 = h4at(st, o), t1 = h4at(st, o + dx), t2 = h4at(st, o + dy), t3 = h4at(st, o + dx + dy);
+    precise float w0 = (1.0 - a) * (1.0 - b), w1 = a * (1.0 - b), w2 = (1.0 - a) * b, w3 = a * b;
+    vec4 r = vec4(0.0);
+    for (int c = 0; c < 3; ++c) {
+        precise float s = ((pfma(w0, float(t0[c]), 0.0) + pfma(w1, float(t1[c]), 0.0)) + pfma(w2, float(t2[c]), 0.0)) + pfma(w3, float(t3[c]), 0.0);
+        r[c] = s;
+    }
+    if (t0.w != float16_t(0.0) || t1.w != float16_t(0.0) || t2.w != float16_t(0.0) || t3.w != float16_t(0.0)) {
+        precise float s = ((w0 * float(t0.w) + w1 * float(t1.w)) + w2 * float(t2.w)) + w3 * float(t3.w);
+        r.w = s;
+    }
+    return vec4(q16rz2(r.xy), q16rz2(r.zw));
+}
+// bilin_at of an f16 x 2 image
+vec2 bilin_h2(uint64_t t, int W, int H, int x0, int y0, float a, float b) {
+    int xa = clamp(x0, 0, W - 1), xb = clamp(x0 + 1, 0, W - 1), ya = clamp(y0, 0, H - 1) * W, yb = clamp(y0 + 1, 0, H - 1) * W;
+    precise float w0 = (1.0 - a) * (1.0 - b), w1 = a * (1.0 - b), w2 = (1.0 - a) * b, w3 = a * b;
+    vec2 t0 = h2at(t, ya + xa), t1 = h2at(t, ya + xb), t2 = h2at(t, yb + xa), t3 = h2at(t, yb + xb);
+    precise vec2 s = ((w0 * t0 + w1 * t1) + w2 * t2) + w3 * t3;
+    return q16rz2(s);
 }
 // qun8 without the f64 branch of fdiv(0, 255)
 float qun8f(float x) {

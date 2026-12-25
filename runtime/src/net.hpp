@@ -216,7 +216,7 @@ struct Net {
         if (a.P2 && (P.k != 1 || a.P2->k != 1 || a.P2->CB != P.OB || !tr)) throw std::runtime_error("chain");
         int lds = ((uselds || a.upin == 4) && P.k == 3) ? P.CB * 16 : 0;
         if (ks > 1) SG = ks;
-        if (lds && ((ks > 1 ? R + 2 : SG * R + 2) * 18 + (a.upin == 1 ? (SG * R / 2 + 4) * 13 : 0)) * (lds + 8) * 2 > 64 * 1024) lds = 0;
+        if (lds && ((ks > 1 ? R + 2 : SG * R + 2) * 18 + (a.upin == 1 ? (SG * R / 2 + 2) * 18 : 0)) * (lds + 8) * 2 > 64 * 1024) lds = 0;
         if (a.upin == 4 && lds != 32) throw std::runtime_error("central fusion needs the LDS path");
         int omax = std::max({pc.O[0], P.nz > 1 ? pc.O[1] : 0, P.nz > 2 ? pc.O[2] : 0});
         const int kp = sep || acc16 ? 0 : keep32;

@@ -2,8 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Presets A/B variant of downsample.comp (same code): path B with alpha_flag = 0 (0xe alpha = the UI alpha, q16) and
-// no HUD-less copy (write_hl = 0; hl / hlc unused).
+// Presets A/B variant of downsample_tex.comp (same code): path B with alpha_flag = 0 (0xe alpha = the UI alpha, q16) and
+// no HUD-less copy (write_hl = 0; hlc unused).
 // DownsampleRGBAndEstimateUIFused, preset C path B (UI given, HUD-less copied), N = 2, alpha_flag = 1
 // (ref/kernels/ui.py downsample_rgb_and_estimate_ui; pipeline.real step 4). One thread per full pixel; the 2x2 block
 // of a low pixel is lanes l, l ^ 1 (x) and l ^ 16 (y) (subgroups of 32 or 64 lanes). Dispatch unchanged: one workgroup
@@ -21,6 +21,8 @@ layout(push_constant, scalar) uniform P {
     int bbc, uic;   // channel codes of bb, ui: 4 = f32 RGBA, < 0 = 8-bit texture as copied (fg_common ld8)
     int stc;        // state 0xe (full, prev): 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
     int loc;        // lrgb (state 0x11): 0 = f32 RGBA, < 0 = f16
+    int hlc_, um;   // um 0: the UI texture; no UI texture, its alpha is, um 1: 1 where bb and hl (code hlc_) differ by more than thr in a channel
+    float thr;      // um 2: 0
 } p;
 
 void main() {
@@ -32,12 +34,14 @@ void main() {
     float dl = 0.0;
     bool msk = false;
     if (in_) {
-        Img ui = Img(p.ui, p.W, p.H, p.uic != 0 ? p.uic : 4);
-        vec2 rbu = rect_bounds(float(p.W), p.invW), rbv = rect_bounds(float(p.H), p.invH);
-        vec2 uv = pixel_uv(x, y, p.W, p.H, p.invW, p.invH);
         vec4 c = ldv(Img(p.bb, p.W, p.H, p.bbc != 0 ? p.bbc : 4), x, y);
-        float cu = rect1_lohi(uv.x, float(p.W), p.invW, rbu.x, rbu.y), cv = rect1_lohi(uv.y, float(p.H), p.invH, rbv.x, rbv.y);
-        float a = sample_fast(ui, cu, cv, 1).w;
+        float a = 0.0;
+        // the point sample at a pixel's centre is the pixel (tools/check_center_tap.py)
+        if (p.um == 0) a = ldv(Img(p.ui, p.W, p.H, p.uic != 0 ? p.uic : 4), x, y).w;
+        else if (p.um == 1) {
+            vec3 e = abs(c.rgb - ldv(Img(p.hl, p.W, p.H, p.hlc_), x, y).rgb);
+            a = max(e.x, max(e.y, e.z)) > p.thr ? 1.0 : 0.0;
+        }
         msk = a > 0.4;
         int stc = p.stc != 0 ? p.stc : 4;
         stvq(p.full, stc, y * p.W + x, vec4(c.xyz, a));
@@ -56,6 +60,6 @@ void main() {
     if ((x & 1) != 0 || (y & 1) != 0 || lx >= p.Wl || ly >= p.Hl) return;
     precise vec3 q = s * 0.25;   // = s / 4 exactly
     stv(p.lrgb, p.loc != 0 ? p.loc : 4, ly * p.Wl + lx, vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0));
-    FBuf(p.lluma).v[ly * p.Wl + lx] = q16rz(lm);
-    FBuf(p.lmask).v[ly * p.Wl + lx] = mi != 0u ? 1.0 : 0.0;
+    HBuf(p.lluma).v[ly * p.Wl + lx] = uint16_t(packHalf2x16(vec2(q16rz(lm), 0.0)));
+    HBuf(p.lmask).v[ly * p.Wl + lx] = uint16_t(mi != 0u);
 }

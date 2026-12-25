@@ -4,7 +4,9 @@
 // frames. tools/fg_rt.py prepares the matrices and compares.
 //   ofg_rt_validate <scene dir> <M dir> <out dir> <dlssg.dll> <shader dir> <cache dir> <frames> <mult> [save frames,...] [--loop N]
 //   ofg_rt_validate --init W H <dlssg.dll> <shader dir> <cache dir>      (create only: builds missing DL1Net / DL2Net kernels)
-// OFG_VAL_PRESET=A: preset A.
+// OFG_VAL_PRESET=A: preset A. OFG_VAL_KEEP: OfgFrameInputs.keep (and OfgCreateInfo.inputs_keep). OFG_VAL_NGX: the states
+// of the DLSS-FG hosts (backbuffer readable, inputs COPY_DEST). OFG_VAL_TEX=typeless|srgb|nouav: the textures typeless, sRGB
+// (colours, no UAV), or the outputs without the UAV flag.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -13,6 +15,7 @@
 #include <dxgi1_6.h>
 
 #include "openfg_api.h"
+#include "seq.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -132,6 +135,7 @@ struct Host {
     }
     void debug_report() {
         if (!iq) return;
+        iq->UnregisterMessageCallback(dbg_cookie);   // it writes into this Host
         std::lock_guard<std::mutex> l(dbg_m);
         int n = 0;
         for (auto& [t, c] : dbg_msgs) printf("d3d12 debug: %dx %s\n", c, t.c_str()), n += c;
@@ -145,6 +149,7 @@ struct Host {
             cl = cl2[i];
             check(ca2[i]->Reset(), "alloc reset");
             check(cl->Reset(ca2[i], nullptr), "list reset");
+            stamp(0);
             return;
         }
         if (cl0) cl = cl0, cl0 = nullptr;
@@ -152,6 +157,7 @@ struct Host {
         check(cl->Reset(ca, nullptr), "list reset");
     }
     void submit() {
+        if (pipe) stamp(1), ++lists;
         check(cl->Close(), "close");
         ID3D12CommandList* l = cl;
         q->ExecuteCommandLists(1, &l);
@@ -163,10 +169,39 @@ struct Host {
         CloseHandle(ev);
         check(dev->GetDeviceRemovedReason(), "device removed");
     }
+    // GPU time of every list between begin() and submit() (timing loop): two timestamps a list
+    ID3D12QueryHeap* qh = nullptr;
+    uint32_t lists = 0;
+    static constexpr uint32_t kLists = 4096;
+    void stamp(uint32_t end) {
+        if (qh && lists < kLists) cl->EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, lists * 2 + end);
+    }
+    void time_lists() {
+        D3D12_QUERY_HEAP_DESC d{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kLists * 2};
+        check(dev->CreateQueryHeap(&d, IID_PPV_ARGS(&qh)), "query heap");
+    }
+    double lists_ms() {   // the mean over the last half
+        const uint32_t n = lists;
+        ID3D12Resource* rb = buf(uint64_t(n) * 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        ID3D12QueryHeap* q0 = qh;
+        qh = nullptr;
+        begin();
+        cl->ResolveQueryData(q0, D3D12_QUERY_TYPE_TIMESTAMP, 0, n * 2, rb, 0);
+        submit();
+        UINT64 f = 1, *t = nullptr;
+        q->GetTimestampFrequency(&f);
+        rb->Map(0, nullptr, (void**)&t);
+        double s = 0;
+        for (uint32_t i = n / 2; i < n; ++i) s += double(t[i * 2 + 1] - t[i * 2]);
+        rb->Unmap(0, nullptr);
+        rb->Release(), q0->Release();
+        return s * 1000.0 / double(f) / double(n - n / 2);
+    }
+    bool no_uav = false;
     ID3D12Resource* tex(uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_STATES st) {
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
         D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                               f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+                               no_uav || f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
         ID3D12Resource* r = nullptr;
         check(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, IID_PPV_ARGS(&r)), "texture");
         return r;
@@ -303,25 +338,44 @@ static int run(int argc, char** argv) {
             else if (!strcmp(f, "bgra8")) cf = DXGI_FORMAT_B8G8R8A8_UNORM;   // the raw RGBA files read as BGRA (R and B swapped)
         }
         const auto RT = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const auto IS = getenv("OFG_VAL_NGX") ? D3D12_RESOURCE_STATE_COPY_DEST : RT;   // the inputs
+        const std::string kind = getenv("OFG_VAL_TEX") ? getenv("OFG_VAL_TEX") : "";
+        auto as = [&](DXGI_FORMAT f) {
+            switch (kind == "typeless" ? 1 : kind == "srgb" ? 2 : 0) {
+            case 1:
+                return f == DXGI_FORMAT_R8G8B8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_TYPELESS : f == DXGI_FORMAT_B8G8R8A8_UNORM ? DXGI_FORMAT_B8G8R8A8_TYPELESS
+                     : f == DXGI_FORMAT_R10G10B10A2_UNORM ? DXGI_FORMAT_R10G10B10A2_TYPELESS : f == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16B16A16_TYPELESS
+                     : f == DXGI_FORMAT_R32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : f == DXGI_FORMAT_R16G16_FLOAT ? DXGI_FORMAT_R16G16_TYPELESS : f;
+            case 2: return f == DXGI_FORMAT_R8G8B8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : f == DXGI_FORMAT_B8G8R8A8_UNORM ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : f;
+            }
+            return f;
+        };
         // OFG_VAL_UIFMT=bgra8: the UI texture as B8G8R8A8_TYPELESS (UE4 games through Streamline), raw files in BGRA order
         const DXGI_FORMAT uf = getenv("OFG_VAL_UIFMT") && !strcmp(getenv("OFG_VAL_UIFMT"), "bgra8") ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM;
-        ID3D12Resource *bb = h.tex(W, H, cf, RT), *hl = h.tex(W, H, cf, RT),
-                       *ui = h.tex(W, H, uf, RT), *dp = h.tex(RW, RH, DXGI_FORMAT_R32_FLOAT, RT),
-                       *mv = h.tex(RW, RH, DXGI_FORMAT_R16G16_FLOAT, RT);
+        ID3D12Resource *bb = h.tex(W, H, as(cf), RT), *hl = h.tex(W, H, as(cf), IS),
+                       *ui = h.tex(W, H, as(uf), IS), *dp = h.tex(RW, RH, as(DXGI_FORMAT_R32_FLOAT), IS),
+                       *mv = h.tex(RW, RH, as(DXGI_FORMAT_R16G16_FLOAT), IS);
+        // OFG_VAL_SEQ: the HUD-less at half size / in the other 32-bit format
+        const bool ten = cf == DXGI_FORMAT_R10G10B10A2_UNORM;
+        ID3D12Resource *hl2 = nullptr, *hl3 = nullptr;
+        if (getenv("OFG_VAL_SEQ")) hl2 = h.tex(W / 2, H / 2, cf, IS), hl3 = h.tex(W, H, ten ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM, IS);
         std::vector<ID3D12Resource*> outs;
-        const auto OS = cf == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const auto OS = cf == DXGI_FORMAT_R9G9B9E5_SHAREDEXP || kind == "nouav" || kind == "srgb" ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         // OFG_VAL_OUTFMT=rgba16f|rgb10a2|rgba8: the outputs in a format other than the backbuffer's; frame 0's generate
         // must be refused (plain and indexed, index 1 and 2) before anything is recorded, then the run stops
         DXGI_FORMAT of = cf;
         const char* ofe = getenv("OFG_VAL_OUTFMT");
         if (ofe) of = !strcmp(ofe, "rgba16f") ? DXGI_FORMAT_R16G16B16A16_FLOAT : !strcmp(ofe, "rgb10a2") ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
-        for (int k = 0; k < N; ++k) outs.push_back(h.tex(W, H, of, ofe ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : OS));
+        h.no_uav = kind == "nouav";
+        for (int k = 0; k < N; ++k) outs.push_back(h.tex(W, H, ofe ? of : as(of), ofe ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : OS));
         bool refused = true;
-        OfgCreateInfo ci{sizeof ci, h.dev, W, H, uint32_t(cf), dll.c_str(), sd.c_str(), cd.c_str(), logfn, preset()};
+        h.no_uav = false;
+        OfgCreateInfo ci{sizeof ci, h.dev, W, H, uint32_t(as(cf)), dll.c_str(), sd.c_str(), cd.c_str(), logfn, preset()};
         if (!getenv("OFG_VAL_NOPRE")) {   // the inputs as frame() gives them (OfgCreateInfo.inputs); OFG_VAL_NOPRE: none, as older hosts
-            ci.inputs[0] = {DXGI_FORMAT_R32_FLOAT, RW, RH}, ci.inputs[1] = {DXGI_FORMAT_R16G16_FLOAT, RW, RH};
-            if (!getenv("OFG_VAL_NOHL")) ci.inputs[2] = {uint32_t(cf), W, H};
-            if (!getenv("OFG_VAL_NOHL") && !getenv("OFG_VAL_NOUI")) ci.inputs[3] = {uint32_t(uf), W, H};
+            ci.inputs[0] = {uint32_t(as(DXGI_FORMAT_R32_FLOAT)), RW, RH}, ci.inputs[1] = {uint32_t(as(DXGI_FORMAT_R16G16_FLOAT)), RW, RH};
+            ci.inputs_keep = getenv("OFG_VAL_KEEP") ? 1 : 0;
+            if (!getenv("OFG_VAL_NOHL")) ci.inputs[2] = {uint32_t(as(cf)), W, H};
+            if (!getenv("OFG_VAL_NOHL") && !getenv("OFG_VAL_NOUI")) ci.inputs[3] = {uint32_t(as(uf)), W, H};
         }
         OfgContext* ctx = nullptr;
         auto t0 = std::chrono::steady_clock::now();
@@ -332,17 +386,24 @@ static int run(int argc, char** argv) {
             snprintf(n, sizeof n, "%04d.raw", f);
             if (load) {
                 h.upload(bb, ld(scene + "/backbuffer/" + n, cb, W, H), cb, RT);
-                h.upload(hl, ld(scene + "/hudless/" + n, cb, W, H), cb, RT);
-                h.upload(ui, ld(scene + "/ui/" + n, 4, W, H), 4, RT);
-                h.upload(dp, ld(scene + "/depth/" + n, 4, RW, RH), 4, RT);
-                h.upload(mv, ld(scene + "/motion_vectors/" + n, 4, RW, RH), 4, RT);
+                h.upload(hl, ld(scene + "/hudless/" + n, cb, W, H), cb, IS);
+                if (hl2) h.upload(hl2, seq_half(ld(scene + "/hudless/" + n, cb, W, H), W, H, cb), cb, IS);
+                if (hl3 && cb == 4) h.upload(hl3, seq_other(ld(scene + "/hudless/" + n, 4, W, H), ten), 4, IS);
+                h.upload(ui, ld(scene + "/ui/" + n, 4, W, H), 4, IS);
+                h.upload(dp, ld(scene + "/depth/" + n, 4, RW, RH), 4, IS);
+                h.upload(mv, ld(scene + "/motion_vectors/" + n, 4, RW, RH), 4, IS);
             }
             snprintf(n, sizeof n, "/M%04d.bin", f);
             std::vector<char> m = rd(mdir + n);
             OfgFrameInputs in{sizeof in};
-            in.depth = {dp, uint32_t(RT)}, in.motion_vectors = {mv, uint32_t(RT)}, in.hudless = {hl, uint32_t(RT)}, in.ui = {ui, uint32_t(RT)};
+            in.depth = {dp, uint32_t(IS)}, in.motion_vectors = {mv, uint32_t(IS)}, in.hudless = {hl, uint32_t(IS)}, in.ui = {ui, uint32_t(IS)};
+            in.keep = getenv("OFG_VAL_KEEP") ? 1 : 0;
             if (getenv("OFG_VAL_NOUI")) in.ui = {};   // HUD-less only (path C)
             if (getenv("OFG_VAL_NOHL")) in.hudless = {}, in.ui = {};   // no HUD-less either (FG Input Upscaler / FSR FG)
+            if (const Seq q = seq_at(f); hl2) {
+                if (q.hl != 1) in.hudless = {q.hl == 2 ? hl2 : q.hl == 3 ? hl3 : nullptr, uint32_t(IS)};
+                if (!q.ui) in.ui = {};
+            }
             in.mv_scale[0] = float(1.0 / (SW ? SW : RW)), in.mv_scale[1] = float(1.0 / (SH ? SH : RH));
             memcpy(in.clip_to_prev_clip, m.data(), 64);
             if (m.size() >= 128) memcpy(in.prev_clip_to_clip, m.data() + 64, 64);
@@ -435,6 +496,7 @@ static int run(int argc, char** argv) {
         }
         if (loop) {   // the last frame again and again (state keeps moving: timing only)
             h.set_pipe(getenv("OFG_VAL_PIPE") != nullptr);
+            if (h.pipe) h.time_lists();
             OfgInfo inf{sizeof inf};
             double sr = 0, sg = 0;
             int n = 0;
@@ -444,6 +506,7 @@ static int run(int argc, char** argv) {
                 if (i >= loop / 2) sr += inf.gpu_ms_real, sg += inf.gpu_ms_generated, ++n;
             }
             h.set_pipe(false);
+            if (h.qh) printf("list ms (mean of the last %u): %.4f\n", h.lists - h.lists / 2, h.lists_ms());
             printf("gpu ms (mean of the last %d): real %.3f, per generated %.3f (%s)\n", n, sr / n, sg / n, inf.gpu_name);
         }
         OfgDestroy(ctx);

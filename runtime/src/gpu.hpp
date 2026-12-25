@@ -2,15 +2,19 @@
 // The kernels on the host's D3D12 device (or its Vulkan device, VkHostGpu). As OpenRR (OpenNR-Denoiser, ours, commit 3d36ea5,
 // gpu/include/opennr_rr/d3d12.hpp + gpu/src/d3d12.cpp, docs/FASE10-D3D12-RUNTIME.md): the pipeline ELF the AMD
 // Vulkan driver builds for our SPIR-V goes to the AMD D3D12 driver (IAmdExtD3DDevice5::CreateComputePipelineFromElf)
-// with the push constants moved to root constants; buffers are reached by GPU virtual address, no descriptor heap.
-// Trimmed here: no image views, no sampler table, no indirect dispatch.
+// with the push constants moved to root constants; buffers are reached by GPU virtual address. The *_v kernels also reach
+// the game's textures through set 0, a descriptor heap of ours the list is not told about (init_views).
+// Trimmed here: no sampler table, no indirect dispatch.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct ID3D12Device;
@@ -20,6 +24,8 @@ struct ID3D12GraphicsCommandList;
 struct ID3D12Fence;
 struct ID3D12RootSignature;
 struct ID3D12QueryHeap;
+struct ID3D12DescriptorHeap;
+struct D3D12_RESOURCE_BARRIER;
 struct ID3D12Resource;
 struct IUnknown;
 
@@ -59,6 +65,14 @@ struct Img {
     uint32_t format = 0;
     uint32_t bpp = 4;
 };
+// texture (subresource 0, box from (0, 0)) -> buffer, rows `pitch` bytes apart (multiple of 256)
+struct TexCopy {
+    Img tex;
+    const Buffer* dst;
+    uint32_t pitch, w, h;
+};
+// the *_v kernels' set 0 (views.glsl): game_in, then game_out
+constexpr uint32_t kViewIn = 5, kViewOut = 5, kViews = kViewIn + kViewOut;
 
 // The adapter as the kernel driver and Plug and Play report it (by LUID), not what a DXGI / Vulkan / D3DKMT vendor spoof shows
 struct RealAdapterInfo {
@@ -121,16 +135,23 @@ public:
     const std::vector<std::string>& labels(uint32_t slot) const { return lab_[slot % kSlots]; }
     uint32_t queries() const { return nquery_; }
 
-    // texture (subresource 0, box from (0, 0)) -> buffer at off, rows `pitch` bytes apart (multiple of 256);
-    // the texture goes to a copy state and back to its own
-    virtual void copy_texture_to_buffer(const Img& tex, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) = 0;
+    // the textures go to a copy state and back to their own, all in one barrier
+    virtual void copy_textures_to_buffers(const std::vector<TexCopy>& c) = 0;
     // buffer rows `pitch` apart -> texture (0, 0) w x h, the texture to a copy state and back
     virtual void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) = 0;
+
+    // for the next dispatches of a *_v kernel: game_in[i] / game_out[i] = tex as DXGI format fmt; views_done() gives the
+    // textures their own state back; settle(): every state back now (the host records next)
+    virtual void view_in(const Img&, uint32_t, uint32_t) {}
+    virtual void view_out(const Img&, uint32_t, uint32_t) {}
+    virtual void views_done() {}
+    virtual void settle() {}
 
 protected:
     uint64_t ts_freq_ = 1;
     uint32_t slot_ = 0, nquery_ = 0;
-    uint32_t hits_ = 0, misses_ = 0, mach_ = 0;
+    std::atomic<uint32_t> hits_{0}, misses_{0};
+    uint32_t mach_ = 0;
     bool mach_named_ = false;
     bool prof_ = getenv("OFG_PROF") != nullptr;
     std::vector<std::string> lab_[kSlots];
@@ -138,6 +159,7 @@ protected:
 
 class D3dGpu : public Gpu {
 public:
+    D3dGpu();
     ~D3dGpu() override;
     bool init(ID3D12Device* dev, const RealAdapterInfo& adapter, const std::wstring& cache_dir, std::string& err);
     ID3D12Device* d3d() const { return dev_; }
@@ -157,15 +179,29 @@ public:
     void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) override;   // own list, waits
     void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) override;       // own list, waits
     Kernel load(const std::filesystem::path& spv_path, uint32_t subgroup = 0) override;
+    // the ELFs the cache does not have, compiled on other threads until precompiled(): load() takes them from made_
+    void precompile(std::vector<std::filesystem::path> spvs);
+    void precompiled();
     void destroy(Kernel& k) override;
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
     void barrier() override;   // UAV barrier (all buffers)
     void stamp(const char* label = "#") override;
 
-    void copy_texture_to_buffer(const Img& tex, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) override;
+    void copy_textures_to_buffers(const std::vector<TexCopy>& c) override;
     void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) override;
 
+    // the descriptor heap and the check that the *_v kernels read and store the bits through it; not empty: why not
+    std::string init_views(const std::filesystem::path& check_spv);
+    void view_in(const Img& tex, uint32_t i, uint32_t fmt) override;
+    void view_out(const Img& tex, uint32_t i, uint32_t fmt) override;
+    void views_done() override;
+    void settle() override;
+
 private:
+    void views_check(const std::filesystem::path& check_spv);
+    void move(const Img& tex, uint32_t want);
+    void pend(const D3D12_RESOURCE_BARRIER& b);
+    bool cached(const std::filesystem::path& spv_path, uint32_t subgroup, std::filesystem::path& file, std::vector<uint8_t>& elf) const;
     std::vector<uint8_t> elf_of(const std::filesystem::path& spv_path, uint32_t subgroup);
     Kernel load_elf(const std::filesystem::path& spv_path, uint32_t subgroup, bool desc);
     bool desc_works(const std::filesystem::path& fill32_spv);
@@ -191,10 +227,18 @@ private:
     ID3D12Resource* qrb_ = nullptr;
     ID3D12GraphicsCommandList* cl_ = nullptr;
     bool dirty_ = false;
+    std::vector<D3D12_RESOURCE_BARRIER> pend_, back_;   // for the next barrier call; the views' textures to their own state
+    static constexpr uint32_t kViewRecs = 64;           // recordings (binds) whose descriptors the heap holds
+    ID3D12DescriptorHeap* heap_ = nullptr;
+    uint64_t heap_cpu_ = 0, heap_gpu_ = 0;
+    uint32_t rec_ = 0;
     const Kernel* bound_ = nullptr;
     std::mutex own_m_;
     std::vector<std::pair<uint64_t, IUnknown*>> grave_;
     uint64_t binds_ = 0;
+    std::mutex made_m_;
+    std::map<std::filesystem::path, std::vector<uint8_t>> made_;
+    std::vector<std::jthread> warm_;   // last: joined before what they use goes
 };
 
 // The game's own VkDevice (made with OfgPrepareVkDevice's additions): SPIR-V straight to pipelines there, buffers by
@@ -232,7 +276,7 @@ public:
     void barrier() override;
     void stamp(const char* label = "#") override;
 
-    void copy_texture_to_buffer(const Img& tex, const Buffer& dst, uint64_t off, uint32_t pitch, uint32_t w, uint32_t h) override;
+    void copy_textures_to_buffers(const std::vector<TexCopy>& c) override;
     void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) override;
 
 private:

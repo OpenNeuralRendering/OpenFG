@@ -17,6 +17,21 @@ SETS = {
     "net": [],
     "net-gfx11": ["-DOFG_GFX11=1"],
 }
+# base kernels built again with defines, as runtime/CMakeLists.txt
+VARIANTS = [
+    ("blend_lite_raw", "blend_lite", ["-DLOW_RAW"]),
+    ("blend_lite_v", "blend_lite", ["-DVIEW_OUT"]),
+    ("blend_lite_raw_v", "blend_lite", ["-DLOW_RAW", "-DVIEW_OUT"]),
+    ("blend_lite_8", "blend_lite", ["-DLOW_RAW", "-DSTATE8"]),
+    ("blend_lite_8_v", "blend_lite", ["-DLOW_RAW", "-DSTATE8", "-DVIEW_OUT"]),
+    ("blend_lite_mix", "blend_lite", ["-DLOW_RAW", "-DSTATE8", "-DMIX8"]),
+    ("blend_lite_mix_v", "blend_lite", ["-DLOW_RAW", "-DSTATE8", "-DMIX8", "-DVIEW_OUT"]),
+    ("pack_a_v", "pack_a", ["-DVIEW_OUT"]),
+    ("downsample_tex_v", "downsample_tex", ["-DVIEWS_IN"]),
+    ("downsample4_tex_v", "downsample4_tex", ["-DVIEWS_IN"]),
+    ("downsample_a_tex_v", "downsample_a_tex", ["-DVIEWS_IN"]),
+    ("imp_lz_v", "imp_lz", ["-DVIEWS_IN"]),
+]
 CONVF_RE = re.compile(
     r"cf_r(\d+)_n(\d+)_s(\d+)_v(\d+)_u(\d+)_p(\d+)_t(\d+)_c(\d+)_l(\d+)_e(\d+)_k(\d+)_o(\d+)_q(\d+)"
 )
@@ -32,6 +47,13 @@ def compile_one(task):
     if len(data) < 4 or (len(data) % 4) != 0:
         raise RuntimeError(f"invalid SPIR-V output for {key}: {len(data)} bytes")
     return key, data
+
+
+def fnv(data):   # runtime/src/fnv.hpp
+    h = 1469598103934665603
+    for b in data:
+        h = (h ^ b) * 1099511628211 & 0xFFFFFFFFFFFFFFFF
+    return h
 
 
 def main():
@@ -72,6 +94,10 @@ def main():
         dst = spv_dir / f"{stem}.spv"
         cmd = [args.glslang, "-V", "--target-env", "vulkan1.3", f"-I{fg_inc}", f"-I{rt_inc}", "-o", str(dst), src]
         tasks.append((stem, cmd, dst))
+        for name, of, defs in VARIANTS:
+            if of == stem:
+                var = spv_dir / f"{name}.spv"
+                tasks.append((name, cmd[:4] + defs + cmd[4:-2] + [str(var), src], var))
 
     # 3. Convf variants for net (RDNA4) and net-gfx11 (RDNA3.5)
     net_src_dir = root / "gpu_fg" / "shaders" / "net"
@@ -106,6 +132,8 @@ def main():
             results.append(fut.result())
 
     results.sort(key=lambda kv: kv[0])
+
+    (out / "kernel_ids.inc").write_text("".join(f'{{"{k}", {fnv(d)}ull}},\n' for k, d in results if "/" not in k), encoding="utf-8")
 
     # 4. Pack into 4-byte aligned binary blob + GAS wrapper + C++ lookup table
     blob = bytearray()

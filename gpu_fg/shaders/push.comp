@@ -3,16 +3,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One push step (ref/kernels/prev2curr.py _push_step), shared by Prev2CurrPush and Prev2CurrPushFine.
 // coarse: f32 (x, y, w) (cw x ch). pulled (the fine level, kept where its weight > 0 or NaN): pkind 0 none,
-// 1 f32, 2 f16; (pw x ph), zeros outside. omode 0: f32 out (x, y, w); 1: f16 RNE out; 2: final, writes (x, y)
-// into the f32 2-channel `out` only where flags & 1.
+// 1 f32, 2 f16; (pw x ph), zeros outside. omode 0: f32 out (x, y, w); 1: f16 RNE out; 2: final, writes (x, y) as f16 'rz'
+// only where flags & 1. csw != 0: coarse is an f16 level of csw x csh, zeros outside.
 #include "fg_common.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
     uint64_t C, Pl, O, flags;
-    int cw, ch, pw, ph, w, h, cmax, pkind, omode;
+    int cw, ch, pw, ph, w, h, cmax, pkind, omode, csw, csh;
 } p;
 
 vec3 coarse_prod(int x, int y) {
+    if (p.csw != 0) {
+        if (x >= p.csw || y >= p.csh) return vec3(0.0);
+        int i = 3 * (y * p.csw + x);
+        float a = h2f(HBuf(p.C).v[i]), b = h2f(HBuf(p.C).v[i + 1]), w = h2f(HBuf(p.C).v[i + 2]);
+        precise float aw = a * w, bw = b * w;
+        return vec3(aw, bw, w);
+    }
     int i = 3 * (y * p.cw + x);
     float a = FBuf(p.C).v[i], b = FBuf(p.C).v[i + 1], w = FBuf(p.C).v[i + 2];
     precise float aw = a * w, bw = b * w;
@@ -25,6 +32,7 @@ void idx(int f, int n, out int c0, out int c1) {
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= p.w || y >= p.h) return;
+    if (p.omode == 2 && (uint(AT(HBuf, p.flags, y * p.w + x, 1)) & 1u) == 0u) return;
     int y0, y1, x0, x1;
     idx(y, p.ch, y0, y1);
     idx(x, p.cw, x0, x1);
@@ -53,7 +61,7 @@ void main() {
         HBuf(p.O).v[3 * o] = uint16_t(f16_rn_bits(r.x));
         HBuf(p.O).v[3 * o + 1] = uint16_t(f16_rn_bits(r.y));
         HBuf(p.O).v[3 * o + 2] = uint16_t(f16_rn_bits(r.z));
-    } else if ((UBuf(p.flags).v[o] & 1u) != 0u) {
-        FBuf(p.O).v[2 * o] = r.x; FBuf(p.O).v[2 * o + 1] = r.y;
+    } else {
+        AT(UBuf, p.O, o, 2) = packHalf2x16(q16rz2(r.xy));
     }
 }

@@ -2,37 +2,30 @@
 #extension GL_GOOGLE_include_directive : require
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The generated frame of preset A (RGBA8 words, k of qun8 = k / 255) -> the output texture's format, rows `pitch`
-// bytes apart, for CopyTextureRegion (preset C's blend_lite writes its frame in that format itself). Also builds the
-// HUD-less-only UI estimate (mode 1): alpha of `ui` = 1 where the backbuffer and the HUD-less differ by more than
-// `thr` in a channel.
+// bytes apart, for CopyTextureRegion (preset C's blend_lite writes its frame in that format itself).
 #include "fg_common.glsl"
 #include "hdr.glsl"
 #include "out_store.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t src, dst, bb, hl;
+    uint64_t src, dst;
     uint pitch;
-    int W, H, fmt, mode;
-    float thr;
-    int xfer;
-    int bbc, hlc;   // mode 1: channel codes of bb and hl (fg_common ld8); the UI alpha goes out as RGBA8 words
-    float pw;       // HDR paper white of the SDR-like space, scRGB units (2.5 = 200 nits)
+    int W, H, fmt;
 } p;
 
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     if (x >= p.W || y >= p.H) return;
     int i = y * p.W + x;
-    if (p.mode == 1) {
-        vec3 a = ldv(Img(p.bb, p.W, p.H, p.bbc), x, y).rgb, b = ldv(Img(p.hl, p.W, p.H, p.hlc), x, y).rgb;
-        vec3 d = abs(a - b);
-        bool ui = max(d.x, max(d.y, d.z)) > p.thr;
-        UBuf(p.dst).v[i] = ui ? 0xFF000000u : 0u;   // read back as RGBA8 (alpha 255 / 255 = 1 exactly)
-        return;
-    }
     uint o = uint(y) * p.pitch;
     uint w = UBuf(p.src).v[i];
     uint r = w & 255u, g = (w >> 8) & 255u, b = (w >> 16) & 255u;
+#ifdef VIEW_OUT   // pack_a_v: dst = 1 + the output's view
+    uvec3 k = uvec3(r, g, b);
+    if (p.fmt == F_RGB10A2) imageStore(game_out[int(p.dst) - 1], ivec2(x, y), view_unorm(uvec4((k * 1023u + 127u) / 255u, 3u), vec4(1023.0, 1023.0, 1023.0, 3.0)));
+    else imageStore(game_out[int(p.dst) - 1], ivec2(x, y), view_unorm(uvec4(k, 255u), vec4(255.0)));
+    return;
+#endif
     if (p.fmt == F_RGBA8) {
         UBuf(p.dst).v[(o >> 2) + uint(x)] = r | (g << 8) | (b << 16) | 0xFF000000u;
     } else if (p.fmt == F_BGRA8) {

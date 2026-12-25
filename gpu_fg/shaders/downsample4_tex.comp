@@ -1,0 +1,101 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// DownsampleRGBAndEstimateUIFused, preset C path B (UI given, HUD-less copied), N = 4 (H > 1440), alpha_flag = 1
+// (ref/kernels/ui.py downsample_rgb_and_estimate_ui; downsample_tex.comp is N = 2). One thread per full pixel; the 4x4
+// block of a low pixel is 16 lanes: local index bits x&1 0, (x>>1)&1 1, y&1 2, (y>>1)&1 3, x>>2 4-6, y>>2 7-9 (32x32
+// full pixels per workgroup). Reduction levels x, y, x, y (lanes ^1, ^4, ^2, ^8) as tree_reduce: color add on all
+// four, |dluma| min, min, add, add, then / 4; mask OR.
+#include "fg_common.glsl"
+#include "wide_in.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t bb, hl, ui, prev;
+    uint64_t full, hlc, lrgb, lluma, lmask;
+    int W, H, Wl, Hl;
+    float invW, invH;
+    int bbc, hlc_, uic;   // channel codes of bb, hl, ui: 4 = f32 RGBA, < 0 = 8-bit texture as copied (fg_common ld8), bb and hl
+                          // also > 255 = 10-bit / FP16 / RGB9E5 texture as copied (wide_in.glsl)
+    int stc;              // state 0x1 / 0xe / 0xf: 4 = f32, < 0 = f16 (fg_common ld8 kind 3)
+    int uia;              // 1: the UI texture's alpha into the HUD-less copy's .w (blend_lite's UI recomposition), else 0
+    int loc;              // lrgb (state 0x11): 0 = f32 RGBA, < 0 = f16 (fg_common ld8 kind 3)
+    int flags;            // bit 0: no HUD-less copy (blend_lite_raw reads the game's 8-bit one); bits 1-2: no UI texture, its
+    float thr;            // alpha is 1 = where bb and hl differ by more than thr in a channel, 2 = 0
+    float pw;             // HDR paper white of wide_in.glsl's bb / hl
+    int prev8, full8;     // prev / full: 1 = RGBA8, alpha 255 = UI (the same f16 values, fg_common un8q), 0 = stc
+} p;
+
+#ifdef VIEWS_IN   // flags bit 3 (*_v): hlc takes hl's 8-bit codes, with the UI's alpha (uia), rows of W texels
+#define HL_READ (p.flags & 9) != 1
+#else
+#define HL_READ (p.flags & 1) == 0
+#endif
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    int x = int(gl_WorkGroupID.x * 32u + (li & 3u) + ((li >> 2) & 28u));
+    int y = int(gl_WorkGroupID.y * 32u + ((li >> 2) & 3u) + ((li >> 5) & 28u));
+    bool in_ = x < p.W && y < p.H;
+    vec3 col = vec3(0);
+    float dl = 0.0;
+    bool msk = false;
+    if (in_) {
+        // the taps at a pixel's centre are the pixel itself (tools/check_center_tap.py)
+        vec4 c = ldw(Img(p.bb, p.W, p.H, p.bbc), x, y, p.pw);
+        int um = (p.flags >> 1) & 3;
+        vec4 h = vec4(0.0);
+        if (um == 1 || HL_READ) h = ldw(Img(p.hl, p.W, p.H, p.hlc_), x, y, p.pw);
+        float a = 0.0;
+        if (um == 0) a = ldv(Img(p.ui, p.W, p.H, p.uic), x, y).w;
+        else if (um == 1) {
+            vec3 d = abs(c.rgb - h.rgb);
+            a = max(d.x, max(d.y, d.z)) > p.thr ? 1.0 : 0.0;
+        }
+        if ((p.flags & 1) == 0) {
+            if (p.hlc_ == 4) {   // f32: any value, the bilinear of an inf / NaN neighbour too
+                vec2 rbu = rect_bounds(float(p.W), p.invW), rbv = rect_bounds(float(p.H), p.invH), uv = pixel_uv(x, y, p.W, p.H, p.invW, p.invH);
+                h = sample_fast(Img(p.hl, p.W, p.H, p.hlc_), rect1_lohi(uv.x, float(p.W), p.invW, rbu.x, rbu.y), rect1_lohi(uv.y, float(p.H), p.invH, rbv.x, rbv.y), 0);
+            }
+            stvq(p.hlc, p.stc, y * p.W + x, vec4(h.xyz, p.uia != 0 ? a : 0.0));
+        }
+#ifdef VIEWS_IN
+        if ((p.flags & 8) != 0) AT(UBuf, p.hlc, y * p.W + x, 2) = unorm8_pack(vec4(h.xyz, p.uia != 0 ? a : 0.0));
+#endif
+        msk = a > 0.4;
+        if (p.full8 != 0) {   // bb 8-bit
+#ifdef VIEWS_IN
+            uint w = p.bbc >= VIEW ? unorm8_pack(c) : AT(UBuf, p.bb, uint(y) * (uint(-p.bbc) >> 3) + uint(x), 2);
+            if (p.bbc < 0 && (-p.bbc & 7) == 2) w = (w & 0xFF00u) | ((w >> 16) & 255u) | ((w & 255u) << 16);
+#else
+            uint w = AT(UBuf, p.bb, uint(y) * (uint(-p.bbc) >> 3) + uint(x), 2);
+            if ((-p.bbc & 7) == 2) w = (w & 0xFF00u) | ((w >> 16) & 255u) | ((w & 255u) << 16);
+#endif
+            AT(UBuf, p.full, y * p.W + x, 2) = (w & 0xFFFFFFu) | (msk ? 0xFF000000u : 0u);
+        }
+        else stvq(p.full, p.stc, y * p.W + x, vec4(c.xyz, msk ? 1.0 : 0.0));
+        col = c.rgb;
+        vec4 pv = p.prev8 != 0 ? un8q(u1at(p.prev, y * p.W + x), 1u) : ldv(Img(p.prev, p.W, p.H, p.stc), x, y);
+        precise float d = luma3(c.rgb) - luma3(pv.rgb);
+        dl = abs(d);
+    }
+    precise vec3 r1 = col + subgroupShuffleXor(col, 1u);
+    precise vec3 r2 = r1 + subgroupShuffleXor(r1, 4u);
+    precise vec3 r3 = r2 + subgroupShuffleXor(r2, 2u);
+    precise vec3 s = r3 + subgroupShuffleXor(r3, 8u);
+    float l1 = fminn(dl, subgroupShuffleXor(dl, 1u));
+    float l2 = fminn(l1, subgroupShuffleXor(l1, 4u));
+    precise float l3 = l2 + subgroupShuffleXor(l2, 2u);
+    precise float l4 = l3 + subgroupShuffleXor(l3, 8u);
+    uint mi = msk ? 1u : 0u;
+    mi |= subgroupShuffleXor(mi, 1u);
+    mi |= subgroupShuffleXor(mi, 4u);
+    mi |= subgroupShuffleXor(mi, 2u);
+    mi |= subgroupShuffleXor(mi, 8u);
+    int lx = x >> 2, ly = y >> 2;
+    if ((x & 3) != 0 || (y & 3) != 0 || lx >= p.Wl || ly >= p.Hl) return;
+    precise vec3 q = s * 0.0625;   // = s / 16 exactly
+    precise float lm = l4 * 0.25;  // = / 4 exactly
+    stv(p.lrgb, p.loc != 0 ? p.loc : 4, ly * p.Wl + lx, vec4(q16rz(q.x), q16rz(q.y), q16rz(q.z), 0.0));
+    HBuf(p.lluma).v[ly * p.Wl + lx] = uint16_t(packHalf2x16(vec2(q16rz(lm), 0.0)));
+    HBuf(p.lmask).v[ly * p.Wl + lx] = uint16_t(mi != 0u);
+}

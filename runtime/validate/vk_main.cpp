@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 
 #include "openfg_api.h"
+#include "seq.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -288,6 +289,10 @@ static int run(int argc, char** argv) {
                                                               : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         Image bb = h.image(W, H, cf), hl = h.image(W, H, cf), ui = h.image(W, H, VK_FORMAT_R8G8B8A8_UNORM), dp = h.image(RW, RH, df),
               mv = h.image(RW, RH, VK_FORMAT_R16G16_SFLOAT);
+        // OFG_VAL_SEQ: the HUD-less at half size / in the other 32-bit format
+        const bool seq = getenv("OFG_VAL_SEQ") != nullptr, ten = cf == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || cf == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+        Image hl2, hl3;
+        if (seq) hl2 = h.image(W / 2, H / 2, cf), hl3 = h.image(W, H, ten ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_A2B10G10R10_UNORM_PACK32);
         std::vector<Image> outs;
         for (int k = 0; k < N; ++k) {
             outs.push_back(h.image(W, H, cf));
@@ -312,6 +317,8 @@ static int run(int argc, char** argv) {
             if (load) {
                 h.upload(bb, rb(rd(scene + "/backbuffer/" + n)), cb, RT);
                 h.upload(hl, rb(rd(scene + "/hudless/" + n)), cb, RT);
+                if (seq) h.upload(hl2, seq_half(rb(rd(scene + "/hudless/" + n)), W, H, cb), cb, RT);
+                if (seq && cb == 4) h.upload(hl3, seq_other(rd(scene + "/hudless/" + n), ten), 4, RT);
                 h.upload(ui, rd(scene + "/ui/" + n), 4, RT);
                 h.upload(dp, rd(scene + "/depth/" + n), 4, DT);
                 h.upload(mv, rd(scene + "/motion_vectors/" + n), 4, RT);
@@ -322,6 +329,10 @@ static int run(int argc, char** argv) {
             in.depth = T(dp), in.motion_vectors = T(mv), in.hudless = T(hl), in.ui = T(ui);
             if (getenv("OFG_VAL_NOUI")) in.ui = {};
             if (getenv("OFG_VAL_NOHL")) in.hudless = {}, in.ui = {};
+            if (const Seq q = seq_at(f); seq) {
+                if (q.hl != 1) in.hudless = q.hl == 2 ? T(hl2) : q.hl == 3 ? T(hl3) : OfgTexture{};
+                if (!q.ui) in.ui = {};
+            }
             in.mv_scale[0] = float(1.0 / RW), in.mv_scale[1] = float(1.0 / RH);
             memcpy(in.clip_to_prev_clip, m.data(), 64);
             if (m.size() >= 128) memcpy(in.prev_clip_to_clip, m.data() + 64, 64);
@@ -382,7 +393,7 @@ static int run(int argc, char** argv) {
         }
         OfgDestroyNow(ctx);
         vkDeviceWaitIdle(h.dev);
-        for (Image* im : {&bb, &hl, &ui, &dp, &mv}) vkDestroyImage(h.dev, im->img, nullptr), vkFreeMemory(h.dev, im->mem, nullptr);
+        for (Image* im : {&bb, &hl, &ui, &dp, &mv, &hl2, &hl3}) vkDestroyImage(h.dev, im->img, nullptr), vkFreeMemory(h.dev, im->mem, nullptr);
         for (auto& im : outs) vkDestroyImage(h.dev, im.img, nullptr), vkFreeMemory(h.dev, im.mem, nullptr);
         vkDestroyFence(h.dev, h.fence, nullptr);
         vkDestroyCommandPool(h.dev, h.pool, nullptr);

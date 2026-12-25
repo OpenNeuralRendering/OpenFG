@@ -234,6 +234,42 @@ void copy_resource_balanced(ID3D12GraphicsCommandList* list, ID3D12Resource* dst
     if (n) list->ResourceBarrier(n, b);
 }
 
+// Zeroes DLSSG.OutputDisableInterpolation: Streamline drops the generated frame when it is set, and makes its buffer
+// again, with whatever the memory held, after every resize.
+void clear_disable_interpolation(ID3D12GraphicsCommandList* list, ID3D12Resource* flag, ID3D12Device* device) {
+    constexpr UINT64 size = 256;
+    static std::mutex m;
+    static ID3D12Resource* zeros = nullptr;
+    static ID3D12Device* owner = nullptr;
+    if (!flag || flag->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return;
+    std::lock_guard<std::mutex> l(m);
+    if (!zeros || owner != device) {
+        if (zeros) zeros->Release();
+        zeros = nullptr;
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
+        const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&zeros)))) return;
+        // written: the memory can come with garbage
+        void* data = nullptr;
+        const D3D12_RANGE none{};
+        if (FAILED(zeros->Map(0, &none, &data))) {
+            zeros->Release();
+            zeros = nullptr;
+            return;
+        }
+        memset(data, 0, size);
+        zeros->Unmap(0, nullptr);
+        owner = device;
+    }
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {flag, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1, &b);
+    list->CopyBufferRegion(flag, 0, zeros, 0, std::min(flag->GetDesc().Width, size));
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    list->ResourceBarrier(1, &b);
+}
+
 enum class Phase { Idle = 0, Building = 1, Ready = 2, Failed = 3 };
 
 struct Feature {
@@ -425,7 +461,8 @@ void start_build(const std::shared_ptr<Feature>& f, std::unique_lock<std::mutex>
                     if (ctx) OfgDestroy(ctx);
                 } else if (r != OFG_OK || !ctx) {
                     f->phase = Phase::Failed;
-                    f->fatal = r != OFG_UNSUPPORTED || !g_runs;
+                    const bool memory = err_msg.find("(0x8007000e)") != std::string::npos;   // of the moment, not of the session
+                    f->fatal = !memory && (r != OFG_UNSUPPORTED || !g_runs);
                     f->reason = err_msg;
                     ofg::asi::log_msg(OptiLog_Error, "OpenFG build failed: %s", f->reason.c_str());
                     publish_status_locked(*f);
@@ -459,6 +496,7 @@ bool record_inputs(Feature& f, ID3D12GraphicsCommandList* list, const NVSDK_NGX_
     ofg_ngx::get_uint(p, "DLSSG.Reset", reset);
     in.depth_inverted = inverted ? 1u : 0u;
     in.reset = reset || f.gap ? 1u : 0u;
+    in.keep = 1;   // index 1 comes next, on this list
     float scale[2] = {};
     ofg_ngx::get_float(p, "DLSSG.MvecScaleX", scale[0]);
     ofg_ngx::get_float(p, "DLSSG.MvecScaleY", scale[1]);
@@ -721,13 +759,14 @@ NVSDK_NGX_Result OFG_NGX_MSABI provider_d3d12_evaluate(ID3D12GraphicsCommandList
             return NVSDK_NGX_Result_FAIL_MissingInput;
         }
 
+        clear_disable_interpolation(list, ofg_ngx::get_d3d12(p, "DLSSG.OutputDisableInterpolation"), f->device);
+
         const ofg::asi::Settings cfg = ofg::asi::current_settings();
-        const unsigned max_allowed = unsigned(std::clamp(cfg.max_generated, 1, 2));
         unsigned int index = 1, count = 1;
         const bool has_index = ofg_ngx::get_uint(p, "DLSSG.MultiFrameIndex", index);
         ofg_ngx::get_uint(p, "DLSSG.MultiFrameCount", count);
         if (!has_index) index = (bb == f->last_bb) ? (f->last_index + 1) : 1;
-        count = std::clamp<unsigned>(std::max(count, index), 1u, max_allowed);
+        count = std::clamp<unsigned>(std::max(count, index), 1u, OFG_MAX_GENERATED);
         index = std::clamp<unsigned>(index, 1u, count);
         f->last_bb = bb;
         f->last_index = index;

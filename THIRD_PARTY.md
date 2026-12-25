@@ -17,7 +17,7 @@
 - Contribution by TheAutomatic (https://github.com/TheAutomatic/OpenFG, branch asi-plugin): parts of his commits
   b4e71fd and 7a85db8 in `runtime/` (the GPU identity through D3DKMT, the root signature on the device a heap reports,
   bounds checks in the ELF and PE parsers, the locked OfgGetLastError, the ExitProcess guard, the R9G9B9E5 format in
-  `runtime/shaders/ingest.comp` and `pack_out.comp`, the Vulkan compiler device made on a cache miss). His commits there
+  `runtime/shaders/ingest.comp` and `pack_a.comp`, the Vulkan compiler device made on a cache miss). His commits there
   are published under PolyForm Noncommercial 1.0.0; on 2026-12-04 TheAutomatic granted OpenNR in writing the use of
   them under the MIT License, also in projects under GPL-3.0-or-later, with his name and the repository URL kept
   (`THEAUTOMATIC-PERMISSION.md`). They are used here under that grant and the notice below. Each commit with his work

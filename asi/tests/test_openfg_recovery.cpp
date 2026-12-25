@@ -3,8 +3,9 @@
 // frame generation has to come back after a refused configuration (preset A above 1440 lines or on RGBA16F), and
 // outputs that never match the backbuffer have to stop the rebuilds without closing the way back. A GPU or weights that
 // never work have to stay an error, with frame generation no longer offered.
-//   test_openfg_recovery <openfg-amd.asi> [folder with nvngx_dlssg.dll] [outputs | warp | broken]
-// needs an RX 9000 / RX 7000. outputs: only the outputs part, from preset C. warp: on Microsoft's software adapter, a GPU
+//   test_openfg_recovery <openfg-amd.asi> [folder with nvngx_dlssg.dll] [outputs | memory | warp | broken]
+// needs an RX 9000 / RX 7000. outputs: only the outputs part, from preset C. memory: the same after a first
+// build that found none. warp: on Microsoft's software adapter, a GPU
 // OpenFG does not run on. broken: the folder's nvngx_dlssg.dll is not one.
 // OpenFG.asi: give a folder's stand-in OptiScaler.dll (asi-legacy/test/fake_opti.cpp) in place of the plugin, with
 // OpenFG.ini beside it (Preset=A, or C for outputs; [Debug] WaitForBuild=true); no menu changes there.
@@ -73,6 +74,7 @@ HMODULE g_host = nullptr;   // the stand-in OptiScaler.dll with OpenFG.asi in it
 bool g_real = false;       // a real OptiScaler: its frame generation makes the frames after a hand-over
 bool g_warp = false;
 OptiDrawTabFn g_draw = nullptr;
+int g_max = -1;    // the same for the maximum: 0 = 2X, 1 = 3X
 int g_pick = -1;   // the preset the next menu draw selects: 0 = C, 1 = A
 const char* g_preset = "A";   // the one in OptiScaler.ini
 int g_builds = 0;
@@ -90,8 +92,9 @@ OptiPluginApi make_api() {
     a.Checkbox = [](const char*, bool*) { return false; };
     a.SliderInt = [](const char*, int32_t*, int32_t, int32_t, const char*) { return false; };
     a.Combo = [](const char* label, int32_t* cur, const char* const*, int32_t, const bool*) {
-        if (g_pick < 0 || !strstr(label, "##ofg_preset")) return false;
-        *cur = g_pick, g_pick = -1;
+        int& pick = strstr(label, "##ofg_preset") ? g_pick : g_max;
+        if (pick < 0 || !(strstr(label, "##ofg_preset") || strstr(label, "##ofg_max"))) return false;
+        *cur = std::exchange(pick, -1);
         return true;
     };
     a.GetBool = [](OptiPlugin*, const char* key, bool def) { return !strcmp(key, "WaitForBuild") ? true : def; };
@@ -109,6 +112,30 @@ OptiPluginApi make_api() {
 void menu_preset(char p) {
     g_pick = p == 'A' ? 1 : 0;
     g_draw(nullptr);
+}
+
+void menu_max(int generated) {
+    g_max = generated - 1;
+    g_draw(nullptr);
+}
+
+// ---- the device out of memory while g_no_memory is on: every default-heap resource refused ----
+
+bool g_no_memory = false;
+using PfnCommitted = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                                 D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+PfnCommitted g_committed = nullptr;
+HRESULT STDMETHODCALLTYPE committed(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* rd,
+                                    D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID id, void** out) {
+    return g_no_memory && hp && hp->Type == D3D12_HEAP_TYPE_DEFAULT ? E_OUTOFMEMORY : g_committed(d, hp, f, rd, s, c, id, out);
+}
+void patch_committed(ID3D12Device* d) {
+    void** slot = *reinterpret_cast<void***>(d) + 27;
+    DWORD old = 0;
+    g_committed = reinterpret_cast<PfnCommitted>(*slot);
+    VirtualProtect(slot, sizeof *slot, PAGE_EXECUTE_READWRITE, &old);
+    *slot = reinterpret_cast<void*>(&committed);
+    VirtualProtect(slot, sizeof *slot, old, &old);
 }
 
 // ---- the game ----
@@ -161,6 +188,8 @@ struct Game {
     NVSDK_NGX_Handle* fg = nullptr;
     ID3D12Resource *bb = nullptr, *dp = nullptr, *mv = nullptr, *out[N] = {};
     int frame = 0;
+    ULONGLONG last_eval = 0;
+    bool late = false;   // the last real frame came after a pause OpenFG.asi takes as a cut (over 500 ms): no history, the frame repeated
 
     ID3D12Resource* res(D3D12_HEAP_TYPE t, D3D12_RESOURCE_DIMENSION dim, UINT64 w, UINT h, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) {
         D3D12_HEAP_PROPERTIES hp{t};
@@ -271,7 +300,12 @@ struct Game {
             p.Set("DLSSG.IsRecording", 1);   // without it dlssg-to-fsr3 opens and closes the list itself
             p.Set("DLSSG.CmdQueue", static_cast<void*>(q));
             p.Set("DLSSG.CmdAlloc", static_cast<void*>(ca));
+            if (k == 1) {
+                if (const char* ms = getenv("OFG_TEST_STALL"); ms && frame % 5 == 0) Sleep(DWORD(atoi(ms)));
+                late = last_eval && GetTickCount64() - last_eval > 450;
+            }
             failed |= NVSDK_NGX_FAILED(proc<decltype(&evaluate_t)>("NVSDK_NGX_D3D12_EvaluateFeature")(cl, fg, &p, nullptr));
+            last_eval = GetTickCount64();
             submit();
         }
         if (host_evaluates() > host) return "OptiScaler's";
@@ -299,10 +333,11 @@ struct Game {
         return v;
     }
     std::string shows(int k) { return pixel(out[k], kOutput, out[k]->GetDesc().Format) == pixel(bb, kBackbuffer, bb->GetDesc().Format) ? "yes" : "no"; }
-    // the same frame a few times over: the last answer
+    // the same frame a few times over: the last answer that no pause of this machine decided
     std::string settle(int n = 4, unsigned generated = N) {
         std::string s;
         while (n--) s = real(generated);
+        for (int i = 0; i < 20 && late; ++i) s = real(generated);
         return s;
     }
 
@@ -337,7 +372,7 @@ int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) return 2;
     const std::wstring mode = argc > 3 ? argv[3] : L"";
-    const bool outputs = mode == L"outputs", never = mode == L"warp" || mode == L"broken";
+    const bool memory = mode == L"memory", outputs = memory || mode == L"outputs", never = mode == L"warp" || mode == L"broken";
     g_warp = mode == L"warp";
     if (outputs) g_preset = "C";
     try {
@@ -451,9 +486,31 @@ int wmain(int argc, wchar_t** argv) {
             expect("A RGBA8", g.settle(), "generated");
             menu_preset('C');
             expect("C RGBA8", g.settle(), "generated");
+
+            printf("-- \"Up to 2X\" picked while the game goes on at 3X\n");
+            menu_max(1);
+            expect("first generated frame", g.settle(), "generated");
+            expect("the second one shows the real frame", g.shows(1), "no");
+            menu_max(2);
+            g.settle();
         } else {
             g.swapchain(1920, 1080, RGBA8);
             g.create();
+            if (memory) {
+                printf("-- no memory for the first build\n");
+                patch_committed(g.dev);
+                g_no_memory = true;
+                expect("no memory", g.real(), g_real ? "OptiScaler's, generated" : g_host ? "OptiScaler's" : "repeated");
+                g_no_memory = false;
+                printf("      reason: %s\n", g_failure.c_str());
+                if (g_host) {
+                    const int n = builds();
+                    expect("memory again, the same size", g.settle(), g_real ? "OptiScaler's, generated" : "OptiScaler's");
+                    expect("builds within the minute", std::to_string(builds() - n), "0");
+                    Sleep(61000);
+                }
+                else g.release(), g.create();
+            }
             expect("C RGBA8", g.settle(), "generated");
         }
 
@@ -465,7 +522,7 @@ int wmain(int argc, wchar_t** argv) {
             expect("builds in 30 real frames", std::to_string(builds() - n), "0");
             expect("the smaller output shows this real frame", g.shows(both ? 0 : 1), "yes");
             g.outputs(1920, 1080, 1920, 1080, RGBA8);
-            if (both) expect("right size again, no history over the skipped frames", g.settle(1), "repeated");
+            if (both) expect("right size again, no history over the skipped frames", g.real(), "repeated");
             expect("outputs of the right size again", g.settle(1), "generated");
         }
 

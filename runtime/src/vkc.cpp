@@ -17,7 +17,8 @@ struct VkCompiler::Impl {
     VkInstance inst = VK_NULL_HANDLE;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE, vlayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout vset = VK_NULL_HANDLE;
     PFN_vkGetPipelineExecutableInternalRepresentationsKHR ir = nullptr;
 };
 
@@ -30,6 +31,8 @@ VkCompiler::VkCompiler() : p_(std::make_unique<Impl>()) {}
 VkCompiler::~VkCompiler() {
     if (p_->dev) {
         vkDestroyPipelineLayout(p_->dev, p_->layout, nullptr);
+        vkDestroyPipelineLayout(p_->dev, p_->vlayout, nullptr);
+        vkDestroyDescriptorSetLayout(p_->dev, p_->vset, nullptr);
         vkDestroyDevice(p_->dev, nullptr);
     }
     if (p_->inst) vkDestroyInstance(p_->inst, nullptr);
@@ -107,6 +110,20 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         lci.pushConstantRangeCount = 1;
         lci.pPushConstantRanges = &pcr;
         check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &p_->layout), "vkCreatePipelineLayout");
+        // the *_v kernels (views.glsl): the game's textures read, then the ones stored into
+        VkDescriptorSetLayoutBinding db[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewIn, VK_SHADER_STAGE_COMPUTE_BIT},
+                                              {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kViewOut, VK_SHADER_STAGE_COMPUTE_BIT}};
+        const VkDescriptorBindingFlags dflags[2] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+        VkDescriptorSetLayoutBindingFlagsCreateInfo dfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+        dfi.bindingCount = 2;
+        dfi.pBindingFlags = dflags;
+        VkDescriptorSetLayoutCreateInfo ddi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dfi};
+        ddi.bindingCount = 2;
+        ddi.pBindings = db;
+        check(vkCreateDescriptorSetLayout(p_->dev, &ddi, nullptr, &p_->vset), "vkCreateDescriptorSetLayout");
+        lci.setLayoutCount = 1;
+        lci.pSetLayouts = &p_->vset;
+        check(vkCreatePipelineLayout(p_->dev, &lci, nullptr, &p_->vlayout), "vkCreatePipelineLayout");
         p_->ir = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
             vkGetDeviceProcAddr(p_->dev, "vkGetPipelineExecutableInternalRepresentationsKHR"));
         if (!p_->ir) throw std::runtime_error("no vkGetPipelineExecutableInternalRepresentationsKHR");
@@ -137,7 +154,7 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::filesystem::path& path,
         cpi.stage.pNext = &rss;
         cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
-    cpi.layout = p_->layout;
+    cpi.layout = path.stem().string().ends_with("_v") ? p_->vlayout : p_->layout;
     cpi.flags = VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR | (getenv("OFG_STATS") ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0);
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateComputePipelines(p_->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);

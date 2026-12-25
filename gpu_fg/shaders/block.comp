@@ -1,0 +1,119 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The small middle of the Prev2Curr fill in one workgroup (ref/kernels/prev2curr.py): Prev2CurrPullMiddle (L4 -> L5 ..
+// L(4 + ps), sums in f32 between its levels), Prev2CurrPush's block pyramid over L(4 + ps) in 32x32 (A0 = products, A1..A5
+// = 2x2 sums, Qj = pulled(Aj); top; pushed back down to 32x32) and its first step below the block, L(ps + 3) -> PG.
+// A thread is a texel of the 32x32; the pyramid sums and the pushed levels are in shared memory.
+#include "fg_common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t L4, L5, PG;   // f16 (x, y, w) levels (L5: written, with ps = 2 only); PG: f32 (x, y, w)
+    int w4, h4, ps;
+    int ow, oh;            // size of PG
+} p;
+shared float A[3][1365];   // 32x32, 16x16 .. 1x1; the 32x32 is the pushed level's at the end
+shared float Q[3][340];    // pushed levels 2x2, 4x4, 8x8, 16x16
+const int A0[6] = int[6](0, 1024, 1280, 1344, 1360, 1364);
+const int Q0[4] = int[4](0, 4, 20, 84);
+
+vec3 at3(uint64_t a, int w, int h, int x, int y) {   // f16 level as f32, zeros outside
+    if (x >= w || y >= h) return vec3(0.0);
+    uint i = 3u * uint(y * w + x);
+    return vec3(h2f(uint(AT(HBuf, a, i, 1))), h2f(uint(AT(HBuf, a, i + 1u, 1))), h2f(uint(AT(HBuf, a, i + 2u, 1))));
+}
+vec3 mulw(vec3 v) { precise float a = v.x * v.z, b = v.y * v.z; return vec3(a, b, v.z); }
+vec3 add4(vec3 a, vec3 b, vec3 c, vec3 d) { precise vec3 l = a + b, r = c + d; precise vec3 t = l + r; return t; }
+vec3 pulled(vec3 s, float n) { float den = max(1e-12, s.z); return vec3(fdiv(s.x, den), fdiv(s.y, den), fdiv(s.z, n)); }
+vec3 q16rn3(vec3 v) { return vec3(q16rn(v.x), q16rn(v.y), q16rn(v.z)); }
+vec3 sumL4(int x, int y) {   // level 5 sums at (x, y)
+    return add4(mulw(at3(p.L4, p.w4, p.h4, 2 * x, 2 * y)), mulw(at3(p.L4, p.w4, p.h4, 2 * x + 1, 2 * y)),
+                mulw(at3(p.L4, p.w4, p.h4, 2 * x, 2 * y + 1)), mulw(at3(p.L4, p.w4, p.h4, 2 * x + 1, 2 * y + 1)));
+}
+vec3 a3(int i) { return vec3(A[0][i], A[1][i], A[2][i]); }
+vec3 q3(int i) { return vec3(Q[0][i], Q[1][i], Q[2][i]); }
+
+// the 3x3-tent push of push.comp: the coarse taps and weights of fine position f
+void idx(int f, int n, out int c0, out int c1) {
+    c0 = f >> 1;
+    c1 = clamp(c0 + ((f & 1) != 0 ? 1 : -1), 0, n - 1);
+}
+vec3 tent(vec3 c00, vec3 c10, vec3 c01, vec3 c11) {
+    vec3 acc = vec3(0);
+    acc = pfma(mulw(c00), vec3(0.5625), acc);
+    acc = pfma(mulw(c10), vec3(0.1875), acc);
+    acc = pfma(mulw(c01), vec3(0.1875), acc);
+    acc = pfma(mulw(c11), vec3(0.0625), acc);
+    float aw = acc.z;
+    float cw = aw >= 1.0 ? 1.0 : aw;
+    cw = aw <= 1e-12 ? 1e-12 : cw;
+    return vec3(fdiv(acc.x, cw), fdiv(acc.y, cw), aw);
+}
+
+void main() {
+    int i = int(gl_LocalInvocationIndex), x = i & 31, y = i >> 5;
+    int w5 = (p.w4 + 1) / 2, h5 = (p.h4 + 1) / 2, wt = p.ps == 1 ? w5 : (w5 + 1) / 2, ht = p.ps == 1 ? h5 : (h5 + 1) / 2;
+    // the 2x2 of L(ps + 3) under this texel: the sum's terms, and what the last step keeps of that level
+    vec3 f[4], c[4];
+    [[unroll]] for (int k = 0; k < 4; ++k) {
+        int X = 2 * x + (k & 1), Y = 2 * y + (k >> 1);
+        if (p.ps == 1) f[k] = at3(p.L4, p.w4, p.h4, X, Y), c[k] = mulw(f[k]);
+        else {
+            f[k] = c[k] = vec3(0.0);
+            if (X < w5 && Y < h5) {
+                c[k] = sumL4(X, Y);
+                f[k] = q16rn3(pulled(c[k], 4.0));
+                uint o = 3u * uint(Y * w5 + X);
+                [[unroll]] for (int e = 0; e < 3; ++e) AT(HBuf, p.L5, o + uint(e), 1) = uint16_t(f16_rn_bits(f[k][e]));
+            }
+        }
+    }
+    vec3 s = pulled(add4(c[0], c[1], c[2], c[3]), p.ps == 1 ? 4.0 : 16.0);
+    s = x < wt && y < ht ? mulw(q16rn3(s)) : vec3(0.0);
+    vec3 q0 = pulled(s, 1.0);
+    [[unroll]] for (int c = 0; c < 3; ++c) A[c][i] = s[c];
+    // sums of 2x2; levels 1 and 2 add the rows first
+    [[unroll]] for (int j = 1; j <= 5; ++j) {
+        barrier();
+        int m = 32 >> j;
+        if (i < m * m) {
+            int a = A0[j - 1] + (i / m) * 4 * m + 2 * (i % m);
+            vec3 v00 = a3(a), v10 = a3(a + 1), v01 = a3(a + 2 * m), v11 = a3(a + 2 * m + 1);
+            vec3 t = j <= 2 ? add4(v00, v01, v10, v11) : add4(v00, v10, v01, v11);
+            [[unroll]] for (int c = 0; c < 3; ++c) A[c][A0[j] + i] = t[c];
+        }
+    }
+    barrier();
+    if (i < 4) {
+        vec3 t = a3(A0[4] + i);
+        t = t.z <= 0.0 ? pulled(a3(A0[5]), 1024.0) : pulled(t, 256.0);
+        [[unroll]] for (int c = 0; c < 3; ++c) Q[c][i] = t[c];
+    }
+    [[unroll]] for (int j = 3; j >= 0; --j) {
+        barrier();
+        int m = 32 >> j, n = m / 2, b = Q0[3 - j];
+        if (i < m * m) {
+            int x0, x1, y0, y1;
+            idx(i % m, n, x0, x1);
+            idx(i / m, n, y0, y1);
+            vec3 r = tent(q3(b + y0 * n + x0), q3(b + y0 * n + x1), q3(b + y1 * n + x0), q3(b + y1 * n + x1));
+            vec3 q = j == 0 ? q0 : pulled(a3(A0[j] + i), float(1 << (2 * j)));
+            if (q.z > 0.0 || isnan(q.z)) r = q;
+            [[unroll]] for (int c = 0; c < 3; ++c) if (j > 0) Q[c][Q0[4 - max(j, 1)] + i] = r[c]; else A[c][i] = r[c];
+        }
+    }
+    barrier();
+    [[unroll]] for (int k = 0; k < 4; ++k) {
+        int X = 2 * x + (k & 1), Y = 2 * y + (k >> 1);
+        if (X >= p.ow || Y >= p.oh) continue;
+        vec3 r = f[k];
+        if (!(r.z > 0.0 || isnan(r.z))) {
+            int x0, x1, y0, y1;
+            idx(X, 32, x0, x1);
+            idx(Y, 32, y0, y1);
+            r = tent(a3(y0 * 32 + x0), a3(y0 * 32 + x1), a3(y1 * 32 + x0), a3(y1 * 32 + x1));
+        }
+        [[unroll]] for (int e = 0; e < 3; ++e) AT(FBuf, p.PG, 3 * (Y * p.ow + X) + e, 2) = r[e];
+    }
+}

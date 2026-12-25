@@ -25,13 +25,41 @@ foreach(src ${SHADERS})
         DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
     list(APPEND SPVS ${o})
 endforeach()
-add_custom_target(rt_shaders ALL DEPENDS ${SPVS})
+# variants, name:source:defines (as asi/build/build_shaders.py). blend_lite_raw: the state's 0x2 / 0xf in the game's 8 bits;
+# _8 / _mix: its 0x1 / 0xe in 8 bits too, or one of the two; *_v: the game's textures through views (views.glsl)
+foreach(v blend_lite_raw:blend_lite:LOW_RAW blend_lite_v:blend_lite:VIEW_OUT blend_lite_raw_v:blend_lite:LOW_RAW,VIEW_OUT
+        blend_lite_8:blend_lite:LOW_RAW,STATE8 blend_lite_8_v:blend_lite:LOW_RAW,STATE8,VIEW_OUT
+        blend_lite_mix:blend_lite:LOW_RAW,STATE8,MIX8 blend_lite_mix_v:blend_lite:LOW_RAW,STATE8,MIX8,VIEW_OUT
+        pack_a_v:pack_a:VIEW_OUT
+        downsample_tex_v:downsample_tex:VIEWS_IN downsample4_tex_v:downsample4_tex:VIEWS_IN downsample_a_tex_v:downsample_a_tex:VIEWS_IN imp_lz_v:imp_lz:VIEWS_IN)
+    string(REPLACE ":" ";" v ${v})
+    list(GET v 0 n)
+    list(GET v 1 src)
+    list(GET v 2 defs)
+    string(REPLACE "," ";-D" defs "-D${defs}")
+    set(src ${FG_SHADERS}/${src}.comp)
+    if(NOT EXISTS ${src})
+        string(REPLACE ${FG_SHADERS} ${CMAKE_CURRENT_SOURCE_DIR}/shaders src ${src})
+    endif()
+    add_custom_command(OUTPUT ${SPV_DIR}/${n}.spv
+        COMMAND ${GLSLANG} -V --target-env vulkan1.3 ${defs} -I${FG_SHADERS} -o ${SPV_DIR}/${n}.spv ${src}
+        DEPENDS ${src} ${SHADER_INCLUDES} VERBATIM)
+    list(APPEND SPVS ${SPV_DIR}/${n}.spv)
+endforeach()
+# what runtime.cpp checks the folder against
+add_executable(kernel_ids cmake/kernel_ids.cpp)
+set(KERNEL_IDS ${CMAKE_BINARY_DIR}/gen/kernel_ids.inc)
+add_custom_command(OUTPUT ${KERNEL_IDS}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/gen
+    COMMAND kernel_ids ${KERNEL_IDS} ${SPVS}
+    DEPENDS kernel_ids ${SPVS} VERBATIM)
+add_custom_target(rt_shaders ALL DEPENDS ${SPVS} ${KERNEL_IDS})
 
 # Outside Windows only the Vulkan host is built (a Vulkan layer in a Linux game process, NRLive's Linux layer):
 # runtime.cpp + vkhost.cpp + weights.cpp, the kernels as above; no D3D12, no DXIL, no OpenFG.asi
 if(NOT WIN32)
     add_library(OpenFgRuntime SHARED src/runtime.cpp src/vkhost.cpp src/weights.cpp)
-    target_include_directories(OpenFgRuntime PUBLIC include PRIVATE src)
+    target_include_directories(OpenFgRuntime PUBLIC include PRIVATE src ${CMAKE_BINARY_DIR}/gen)
     target_link_libraries(OpenFgRuntime PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
     set_target_properties(OpenFgRuntime PROPERTIES CXX_VISIBILITY_PRESET hidden LIBRARY_OUTPUT_DIRECTORY ${STAGE})
     add_dependencies(OpenFgRuntime rt_shaders)

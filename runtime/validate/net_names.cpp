@@ -31,7 +31,7 @@ public:
     void dispatch(const Kernel&, const void*, uint32_t, uint32_t, uint32_t, uint32_t) override {}
     void barrier() override {}
     void stamp(const char*) override {}
-    void copy_texture_to_buffer(const Img&, const Buffer&, uint64_t, uint32_t, uint32_t, uint32_t) override {}
+    void copy_textures_to_buffers(const std::vector<TexCopy>&) override {}
     void copy_buffer_to_texture(const Buffer&, uint32_t, const Img&, uint32_t, uint32_t) override {}
 };
 

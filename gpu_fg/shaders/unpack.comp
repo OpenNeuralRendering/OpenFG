@@ -2,17 +2,19 @@
 #extension GL_GOOGLE_include_directive : require
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Prev2CurrUnpackPull, per-pixel part (ref/kernels/prev2curr.py prev2curr_unpack_pull up to the bits): decodes the
-// scatter key, tests it against the camera motion and writes the raw prev->curr vector (PX, PY), the empty mask
-// (0x2c, qun8) and bits (bit0 = dynamic here, bit1 = dynamic and the key does not fit). close.comp does the rest.
+// scatter key, tests it against the camera motion and writes the raw prev->curr vector (PX, PY) as f16 'rz' and 16-bit
+// bits (bit0 = dynamic here, bit1 = dynamic and the key does not fit, bit2 = no key: the empty mask 0x2c). close_pull.comp does
+// the rest.
 #include "fg_common.glsl"
 #include "p2c_common.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t mv, dep, dyn, keys, p2c, empty, bits, M;
+    uint64_t mv, dep, dyn, keys, p2c, bits, M;
     int W, H;
     float offx, offy, tol, dscale, dmax;
     int inverted;
     float rW, rH;   // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
+    vec3 k20;       // mv20
 } p;
 
 const int64_t SENT = int64_t(0x7FFFFFFF7FFFFFFFul);
@@ -36,12 +38,13 @@ void main() {
     reproject(uv.x, uv.y, dd.y, dd.z, dd.x, p.M, X, Y, cx, cy, cw);
     vec2 cam = cam_motion(X, Y, cx, cy, cw, p.W, p.H);
     precise float su = uv.x + fdiv(cam.x, float(p.W)), sv = uv.y + fdiv(cam.y, float(p.H));
-    vec4 t = sample_fast(Img(p.mv, p.W, p.H, 2), su, sv, 1);
+    if (!(isfin(su) && isfin(sv))) su = 0.0, sv = 0.0;
+    vec2 t = mv20(p.mv, p.k20, clamp(floor_mul(sv, p.H), 0, p.H - 1) * p.W + clamp(floor_mul(su, p.W), 0, p.W - 1));
     float ex = pfma(t.x, float(p.W), cam.x);
     float ey = pfma(t.y, float(p.H), cam.y);
     precise float ey2 = ey * ey;
     float c26 = pfma(ex, ex, ey2);
-    bool p3 = sample_fast(Img(p.dyn, p.W, p.H, 1), uv.x, uv.y, 1).x != 0.0;
+    bool p3 = AT(HBuf, p.dyn, i, 1) != uint16_t(0);
     float a = kdepth <= 0.0 ? 0.0 : (p.dmax <= kdepth ? p.dmax : kdepth);
     precise float lc = lin * cw;
     float e = p3 ? lin : lc;
@@ -49,8 +52,7 @@ void main() {
     precise float ab = a - b;
     bool p4 = (abs(ab) > p.tol) || empty;
     bool keep_cam = !p3 && (p4 || (c26 < 0.25) || !dyn_src);
-    FBuf(p.p2c).v[2 * i] = keep_cam ? cam.x : -kmx;
-    FBuf(p.p2c).v[2 * i + 1] = keep_cam ? cam.y : -kmy;
-    FBuf(p.empty).v[i] = empty ? 1.0 : 0.0;
-    UBuf(p.bits).v[i] = (p3 ? 1u : 0u) | ((p3 && p4) ? 2u : 0u);
+    vec2 v = q16rz2(keep_cam ? cam : vec2(-kmx, -kmy));   // -kmx, -kmy: f16 values, kept by it
+    AT(UBuf, p.p2c, i, 2) = packHalf2x16(v);
+    AT(HBuf, p.bits, i, 1) = uint16_t((p3 ? 1u : 0u) | ((p3 && p4) ? 2u : 0u) | (empty ? 4u : 0u));
 }

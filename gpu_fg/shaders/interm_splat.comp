@@ -1,0 +1,91 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// interm_scatter.comp for the runtime: the same keys, with a border of 1 in the shared tile (the 3x3 bounds and the common
+// 2x2 splat; the cells farther away, where the vectors spread, read the buffers).
+#include "fg_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t c2p, p2c, dc, dp, k25, k26;
+    int W, H;
+    float t, zthr, rW, rH, rmv;   // frcp(W), frcp(H), frcp(mv_div)
+    vec3 k20;   // mv20
+} p;
+
+int half_;
+shared vec2 s_mv[18][18];
+shared float s_z[18][18];
+vec2 mvp(int X, int Y) {
+    int i = clamp(Y, 0, p.H - 1) * p.W + clamp(X, 0, p.W - 1);
+    if (half_ == 0) {
+        vec2 w = mv20(p.c2p, p.k20, i);
+        precise float a = 1.0 - p.t;
+        precise float mx = a * (w.x * float(p.W)), my = a * (w.y * float(p.H));
+        return vec2(mx, my);
+    }
+    vec2 w = unpackHalf2x16(AT(UBuf, p.p2c, i, 2));
+    precise float mx = p.t * w.x, my = p.t * w.y;
+    return vec2(mx, my);
+}
+float linz(int X, int Y) { return AT(FBuf, half_ == 0 ? p.dc : p.dp, clamp(Y, 0, p.H - 1) * p.W + clamp(X, 0, p.W - 1), 2); }
+int sat_i(float d) { return d >= 2147483648.0 ? 2147483647 : (d < -2147483648.0 ? int(0x80000000u) : int(d)); }
+int ceil_i(float x) { return isnan(x) ? 0 : sat_i(ceil(x)); }
+int trunc_i(float x) { return isnan(x) ? 0 : sat_i(trunc(x)); }
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    half_ = int(gl_WorkGroupID.z);
+    int ox = int(gl_WorkGroupID.x) * 16 - 1, oy = int(gl_WorkGroupID.y) * 16 - 1;
+    for (int i = int(gl_LocalInvocationIndex); i < 324; i += 256) {
+        int a = i / 18, b = i % 18;
+        s_mv[a][b] = mvp(ox + b, oy + a);
+        s_z[a][b] = linz(ox + b, oy + a);
+    }
+    barrier();
+    if (x >= p.W || y >= p.H) return;
+    int lx = x - ox, ly = y - oy;
+    vec2 mc = s_mv[ly][lx];
+    float zc = s_z[ly][lx], mz = -10000.0, nz = 10000.0;
+    precise float cx = float(x) + 0.5, cy = float(y) + 0.5;
+    float mx = -10000.0, my = -10000.0, nx = 10000.0, ny = 10000.0;
+    [[unroll]] for (int dx = -1; dx <= 1; ++dx)
+        [[unroll]] for (int dy = -1; dy <= 1; ++dy) {
+            vec2 v = s_mv[ly + dy][lx + dx];
+            precise float px = (cx + float(dx)) + v.x, py = (cy + float(dy)) + v.y;
+            float zz = s_z[ly + dy][lx + dx];
+            mx = fmaxn(mx, px); my = fmaxn(my, py); mz = fmaxn(mz, zz);
+            nx = fminn(nx, px); ny = fminn(ny, py); nz = fminn(nz, zz);
+        }
+    precise float tx = cx + mc.x, ty = cy + mc.y;
+    precise float a1 = mx - tx, a2 = nx - tx, b1 = my - ty, b2 = ny - ty;
+    precise float spx5 = fmaxn(abs(a1), abs(a2)) + 0.5, spy5 = fmaxn(abs(b1), abs(b2)) + 0.5;
+    precise float z1 = mz - zc, z2 = nz - zc;
+    bool edge = abs(z1) > p.zthr || abs(z2) > p.zthr;
+    int sx = edge ? 2 : clamp(ceil_i(spx5), 2, 5), sy = edge ? 2 : clamp(ceil_i(spy5), 2, 5);
+    precise float my2 = mc.y * mc.y;
+    float mv2 = pfma(mc.x, mc.x, my2);
+    precise float q_mv = mv2 * p.rmv;
+    float thr = fmaxn(1.0, q_mv);
+    precise float q_x = -mc.x * p.rW, q_y = -mc.y * p.rH;
+    int64_t key = int64_t((uint64_t(floatBitsToUint(zc)) << 32) | uint64_t(f16pk(vec2(q_y, q_x))));
+    int sgx = mc.x > 0.0 ? 1 : -1, sgy = mc.y > 0.0 ? 1 : -1;
+    int itx = trunc_i(mc.x), ity = trunc_i(mc.y);
+    uint64_t kb = half_ == 0 ? p.k25 : p.k26;
+    for (int i = 0; i < sx; ++i)
+        for (int j = 0; j < sy; ++j) {
+            int nxp = x + sgx * i, nyp = y + sgy * j;
+            int gx = nxp + itx, gy = nyp + ity;
+            if (gx < 0 || gx >= p.W || gy < 0 || gy >= p.H) continue;
+            bool in1 = i < 2 && j < 2;
+            vec2 v = in1 ? s_mv[nyp - oy][nxp - ox] : mvp(nxp, nyp);
+            precise float ex = v.x - mc.x, ey = v.y - mc.y;
+            precise float ey2 = ey * ey;
+            bool skip = !(pfma(ex, ex, ey2) < thr);
+            if (half_ == 0 && skip) {
+                precise float dz = trunc(in1 ? s_z[nyp - oy][nxp - ox] : linz(nxp, nyp)) - zc;   // depth in 0 .. 1e7: its whole part exactly
+                skip = !(abs(dz) < 3.0);
+            }
+            if (skip) continue;
+            atomicMin(AT(I64Buf, kb, gy * p.W + gx, 3), key);
+        }
+}

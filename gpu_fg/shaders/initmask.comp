@@ -13,6 +13,5 @@ void main() {
     precise float rg = c.x + c.y;
     precise float s = c.z + rg;
     int i = y * p.W + x;
-    FBuf(p.o).v[2 * i] = q16rz(sat(fdiv(s, 3.0)));
-    FBuf(p.o).v[2 * i + 1] = 0.0;
+    UBuf(p.o).v[i] = packHalf2x16(vec2(q16rz(sat(fdiv(s, 3.0))), 0.0));
 }

@@ -1,0 +1,138 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// opull.comp for the runtime: the same values with the hole mask read as bits (fused_bits.comp), the frame straight into
+// the output texture's 8-bit format (rows pitch bytes apart, bgr = 1: BGRA), and the pull levels 1..4 (f16; opl.comp k = 1..4)
+// from the workgroup's own sums: a 16x16 block holds whole cells of the four. hf = 1 for the blocks with a hole; mask only there
+#define HW_FTZ
+#include "fg_common.glsl"
+#include "interm_common.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t ia, ib, inp, lo, mask, hf, sig, L1, L2, L3, L4, o8;
+    int W, H, wl, hl, s, rowm;   // rowm: 16-bit words per row of inp
+    uint pitch;
+    int bgr;
+} p;
+
+shared uint sm_r[20];
+shared uint sm_any;
+shared vec4 sm_s[16][16], sm_1[8][8], sm_2[4][4], sm_3[2][2];
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer U4Buf { uvec4 v[]; };
+
+vec4 lo4(int i) {   // channels 0..3 of a cell (one 16-byte load)
+    uvec4 w = AT(U4Buf, p.lo, i, 4);
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+f16vec3 px3(uint64_t a, int i) {
+    uvec2 w = AT(H4Buf, a, i, 3);
+    return f16vec3(unpackFloat2x16(w.x), unpackFloat2x16(w.y).x);
+}
+vec3 bilerp(uint64_t img, float px, float py) {
+    float Fx = floor(px), Fy = floor(py);
+    int ix = int(Fx), iy = int(Fy);
+    precise float fx = px - Fx, fy = py - Fy, gx = 1.0 - fx, gy = 1.0 - fy;
+    int x0 = clamp(ix, 0, p.W - 1), x1 = clamp(ix + 1, 0, p.W - 1);
+    int r0 = clamp(iy, 0, p.H - 1) * p.W, r1 = clamp(iy + 1, 0, p.H - 1) * p.W;
+    precise float w00 = gx * gy, w10 = fx * gy, w01 = gx * fy, w11 = fx * fy;
+    f16vec3 c00 = px3(img, r0 + x0), c10 = px3(img, r0 + x1), c01 = px3(img, r1 + x0), c11 = px3(img, r1 + x1);
+    vec3 r;
+    [[unroll]] for (int c = 0; c < 3; ++c) {
+        float a = pfma(w00, float(c00[c]), pfma(w10, float(c10[c]), 0.0));
+        a = pfma(w01, float(c01[c]), a);
+        r[c] = pfma(w11, float(c11[c]), a);
+    }
+    return r;
+}
+uint row(int gx, int Y) { return gx < 0 || gx >= p.rowm ? 0xFFFFu : uint(AT(HBuf, p.inp, Y * p.rowm + gx, 1)); }
+vec4 add4(vec4 a, vec4 b) { precise vec4 r = a + b; return r; }
+void level(uint64_t L, int k, int lx, int ly, vec4 s) {
+    int w = (p.W + (1 << k) - 1) >> k, h = (p.H + (1 << k) - 1) >> k;
+    int x = (int(gl_WorkGroupID.x) << (4 - k)) + lx, y = (int(gl_WorkGroupID.y) << (4 - k)) + ly;
+    if (x >= w || y >= h) return;
+    float rd = ircp(ifmax(EPS_W, s.w));
+    precise vec3 c = s.xyz * rd;
+    precise float a = s.w * (1.0 / float(1 << (2 * k)));
+    AT(H4Buf, L, y * w + x, 3) = uvec2(f16pk(c.xy), f16pk(vec2(c.z, a)));
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y), t = int(gl_LocalInvocationIndex);
+    int gx = int(gl_WorkGroupID.x), ox = gx * 16, oy = int(gl_WorkGroupID.y) * 16;
+    if (t == 0) sm_any = 0u;
+    if (t < 20) {
+        int Y = oy + t - 2;
+        uint m = 0xFFFFFu;   // bit b: a hole, or outside the image, at x = ox - 2 + b
+        if (Y >= 0 && Y < p.H) {
+            m = (row(gx - 1, Y) >> 14) | (row(gx, Y) << 2) | ((row(gx + 1, Y) & 3u) << 18);
+            int e = p.W - ox + 2;
+            if (e < 20) m |= 0xFFFFFu << e;
+        }
+        sm_r[t] = m & 0xFFFFFu;
+    }
+    barrier();
+    int x = ox + lx, y = oy + ly;
+    vec4 S = vec4(0);
+    bool hole = false;
+    if (x < p.W && y < p.H) {
+        // 3x3 closing: the dilated rows (bit b: any of b..b+2 of 3 rows), then all of 3x3
+        uint m0 = sm_r[ly], m1 = sm_r[ly + 1], m2 = sm_r[ly + 2], m3 = sm_r[ly + 3], m4 = sm_r[ly + 4];
+        uint d0 = m0 | m1 | m2, d1 = m1 | m2 | m3, d2 = m2 | m3 | m4;
+        d0 |= (d0 >> 1) | (d0 >> 2), d1 |= (d1 >> 1) | (d1 >> 2), d2 |= (d2 >> 1) | (d2 >> 2);
+        hole = (((d0 & d1 & d2) >> lx) & 7u) == 7u;
+
+        float fxp = float(x), fyp = float(y), rs = 1.0 / float(p.s);   // s = 1, 2, 4, 8, 16: exact
+        precise float ly_ = min(rs * fyp, float(p.hl - 1)), lx_ = min(rs * fxp, float(p.wl - 1));
+        float Fy = floor(ly_), Fx = floor(lx_);
+        int iy0 = int(Fy), ix0 = int(Fx);
+        int r0 = iy0 * p.wl, r1 = min(iy0 + 1, p.hl - 1) * p.wl, ix1 = min(ix0 + 1, p.wl - 1);
+        precise float fy = ly_ - Fy, fx = lx_ - Fx, hx = 1.0 - fx, hy = 1.0 - fy;
+        vec4 l00 = lo4(r0 + ix0), l10 = lo4(r0 + ix1), l01 = lo4(r1 + ix0), l11 = lo4(r1 + ix1);
+        float v[4];
+        [[unroll]] for (int c = 0; c < 4; ++c) {
+            precise float q0 = fx * l10[c], q1 = fx * l11[c];
+            float top = pfma(hx, l00[c], q0), bot = pfma(hx, l01[c], q1);
+            precise float q2 = fy * bot;
+            precise float q = pfma(hy, top, q2) * float(p.s);
+            v[c] = q;
+        }
+        precise float a0 = fx * AT(FBuf, p.sig, r0 + ix1, 2), a1 = fx * AT(FBuf, p.sig, r1 + ix1, 2);
+        float st_ = pfma(hx, AT(FBuf, p.sig, r0 + ix0, 2), a0), sb_ = pfma(hx, AT(FBuf, p.sig, r1 + ix0, 2), a1);
+        precise float a2 = fy * sb_;
+        float alpha = pfma(hy, st_, a2);
+        precise float ax = v[0] + fxp, ay = v[1] + fyp, bx = v[2] + fxp, by = v[3] + fyp, na = 1.0 - alpha;
+        vec3 a = bilerp(p.ia, ax, ay), b = bilerp(p.ib, bx, by), rgb;
+        [[unroll]] for (int c = 0; c < 3; ++c) {
+            precise float q = na * b[c];
+            rgb[c] = hole ? 0.0 : sat(pfma(alpha, a[c], q));
+        }
+        AT(UBuf, p.o8, uint(y) * (p.pitch >> 2) + uint(x), 2) = unorm8_pack(vec4(p.bgr != 0 ? rgb.zyx : rgb, 1.0));   // push_fine writes the holes
+        S = vec4(rgb, hole ? 0.0 : 1.0);
+    }
+    sm_s[ly][lx] = S;
+    if (hole) atomicOr(sm_any, 1u);
+    barrier();
+    if (sm_any != 0u && x < p.W && y < p.H) AT(FBuf, p.mask, y * p.W + x, 2) = hole ? 1.0 : 0.0;
+    if (t == 0) AT(UBuf, p.hf, int(gl_WorkGroupID.y) * ((p.W + 15) >> 4) + gx, 2) = sm_any;
+    // 2x2 sums (a00 + a01) + (a10 + a11), zeros outside
+    if (lx < 8 && ly < 8) {
+        vec4 s = add4(add4(sm_s[2 * ly][2 * lx], sm_s[2 * ly][2 * lx + 1]), add4(sm_s[2 * ly + 1][2 * lx], sm_s[2 * ly + 1][2 * lx + 1]));
+        sm_1[ly][lx] = s;
+        level(p.L1, 1, lx, ly, s);
+    }
+    barrier();
+    if (lx < 4 && ly < 4) {
+        vec4 s = add4(add4(sm_1[2 * ly][2 * lx], sm_1[2 * ly][2 * lx + 1]), add4(sm_1[2 * ly + 1][2 * lx], sm_1[2 * ly + 1][2 * lx + 1]));
+        sm_2[ly][lx] = s;
+        level(p.L2, 2, lx, ly, s);
+    }
+    barrier();
+    if (lx < 2 && ly < 2) {
+        vec4 s = add4(add4(sm_2[2 * ly][2 * lx], sm_2[2 * ly][2 * lx + 1]), add4(sm_2[2 * ly + 1][2 * lx], sm_2[2 * ly + 1][2 * lx + 1]));
+        sm_3[ly][lx] = s;
+        level(p.L3, 3, lx, ly, s);
+    }
+    barrier();
+    if (t == 0) level(p.L4, 4, 0, 0, add4(add4(sm_3[0][0], sm_3[0][1]), add4(sm_3[1][0], sm_3[1][1])));
+}

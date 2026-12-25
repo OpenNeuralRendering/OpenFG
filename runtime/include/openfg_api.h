@@ -5,7 +5,8 @@
  *
  * Per real frame, two recordings with the same slot (0..OFG_SLOTS-1, e.g. frame id % 4):
  *   1. OfgRecordFrameInputs: depth, motion vectors, HUD-less and UI are copied into the slot (on a list that runs
- *      while the game still owns them, e.g. where an FG prepare pass runs).
+ *      while the game still owns them, e.g. where an FG prepare pass runs). With `keep` they are not copied but read in
+ *      place by 2., recorded right after on the same list.
  *   2. OfgRecordGenerate: the backbuffer of the same frame, then the real-frame half of the algorithm and `count`
  *      generated frames between the previous real frame and this one, written to outputs[0..count-1].
  * Texture states are given by the host and left as given. Buffers of the runtime are released late (the runtime
@@ -41,7 +42,7 @@ extern "C" {
 #endif
 
 #define OFG_ABI_VERSION 2u
-#define OFG_RUNTIME_VERSION "0.1.3"
+#define OFG_RUNTIME_VERSION "0.1.4"
 #define OFG_SLOTS 4u
 #define OFG_MAX_GENERATED 5u   /* up to 6X */
 
@@ -132,6 +133,7 @@ typedef struct OfgCreateInfo {
        that come different later still work (their buffers are made then, as without this). */
     struct { uint32_t format, width, height; } inputs[4];
     uint32_t render_width, render_height;
+    uint32_t inputs_keep;        /* 1: OfgFrameInputs.keep will be 1 (no copies of those inputs made here that it saves) */
 } OfgCreateInfo;
 
 typedef struct OfgFrameInputs {
@@ -146,6 +148,10 @@ typedef struct OfgFrameInputs {
     float prev_clip_to_clip[16]; /* its inverse as the game gives it (Streamline); all zero = inverted here */
     uint32_t depth_inverted;     /* 1: near = 1 (reverse Z) */
     uint32_t reset;              /* 1: camera cut, no history */
+    uint32_t keep;               /* optional (in `size`, added 2026-12): 1 = OfgRecordGenerate / Indexed index 1 of this slot
+                                    comes next on the same recording of command_list and nothing before it writes these
+                                    textures or changes their states: they are read there, in place where their format
+                                    and flags allow it, and nothing is recorded here. 0 = copied here */
 } OfgFrameInputs;
 
 typedef struct OfgGenerateDesc {

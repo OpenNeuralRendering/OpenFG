@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The texels imp_lz.comp samples: they depend on x or on y alone, so once per render size. For each of the W columns, then
+// each of the H rows, 6 u16: the depth's at -1, 0, +1 texels, the MVs' at -1, 0, +1
+#include "fg_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t o;
+    int W, H, dW, dH;
+    float dinvx, dinvy;   // f32(1 / dW), f32(1 / dH) from the host: the IEEE f32 reciprocals for every n <= 16384 (checked)
+    float rW, rH;         // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
+} p;
+
+const float BIAS = -1.1920929e-07;
+
+float rect_b(float c, float b, float s, float i) {
+    float p0 = pfma(i, pfma(c, s, b), BIAS);
+    float lo = mul_dir32(b + 0.5, i, true);
+    precise float bs = b + s;
+    precise float bh = bs + -0.5;
+    float hi = mul_dir32(bh, i, false);
+    float p1 = p0 >= hi ? hi : p0;
+    return p1 <= lo ? lo : p1;
+}
+uint texel(float u, int n) { return uint(isfin(u) ? clamp(floor_mul(u, n), 0, n - 1) : 0); }
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.W + p.H) return;
+    const bool row = i >= p.W;
+    const int k = row ? i - p.W : i, n = row ? p.dH : p.dW;
+    vec2 uv = pixel_uv_r(k, k, p.W, p.H, p.rW, p.rH);
+    float u = row ? uv.y : uv.x, f = float(n), inv = row ? p.dinvy : p.dinvx, d = n <= 16384 ? inv : frcp(f);
+    precise float um = u - d, up = u + d, u0 = u + 0.0;
+    uint l = texel(rect_b(um, 0.0, f, inv), n), c = texel(rect_b(u, 0.0, f, inv), n), r = texel(rect_b(up, 0.0, f, inv), n), m = texel(rect_b(u0, 0.0, f, inv), n);
+    UBuf o = UBuf(p.o);
+    o.v[3 * i] = l | (c << 16), o.v[3 * i + 1] = r | (l << 16), o.v[3 * i + 2] = m | (r << 16);
+}

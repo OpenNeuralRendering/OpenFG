@@ -8,16 +8,35 @@
 #include "fg_common.glsl"
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(push_constant, scalar) uniform P {
-    uint64_t t0, t8, t16, t24, t32, t40, t48, fuv, fpx, t72, T, prod, err;
+    uint64_t t0, t8, t16, t24, t32, t40, t48, fuv, fpx, bits, T, prod, err;   // t16, t24: 16-bit 0 / 1; fpx: f16; bits: unpack.comp's, & 4 = 0x2c
     int W, H, sx, sy, Wt, Ht, pl, pt;
-    int c0;   // t0 / t8 (state 0x11): 0 = f32 RGBA, < 0 = f16 (fg_common ld8 kind 3)
     float rW, rH;   // f32(1 / W), f32(1 / H) (0: pixel_uv by division)
+    vec3 k20;       // fuv: mv20
 } p;
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf16 { uvec4 v[]; };
 shared uint sT[8 * 8 * 48];   // f16 bits of the workgroup's 8x8 tensor positions
 
-float err3(vec4 a, vec4 b) {
+float empty(int x, int y) { return (uint(AT(HBuf, p.bits, clamp(y, 0, p.sy - 1) * p.sx + clamp(x, 0, p.sx - 1), 1)) & 4u) != 0u ? 1.0 : 0.0; }
+// t0 / t8 as f16 RGB; the reads go out together, their conversions after
+vec3 rgb(uvec2 h) { return vec3(unpackHalf2x16(h.x), unpackHalf2x16(h.y).x); }
+uvec2 lo(uint64_t a, int x, int y) { return AT(H4Buf, a, y * p.W + x, 3); }
+float half1(uint64_t a, int i) { return unpackHalf2x16(uint(AT(HBuf, a, i, 1))).x; }
+struct Tap { ivec4 c; vec4 w; };
+Tap tap(float u, float v) {   // sample_fast's
+    if (!(isfin(u) && isfin(v))) { u = 0.0; v = 0.0; }
+    int x0, y0;
+    float a, b;
+    coord8(u, p.W, x0, a);
+    coord8(v, p.H, y0, b);
+    precise vec4 w = vec4((1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b);
+    return Tap(clamp(ivec4(x0, y0, x0 + 1, y0 + 1), ivec4(0), ivec4(p.W - 1, p.H - 1, p.W - 1, p.H - 1)), w);
+}
+vec3 bilin(Tap t, uvec2 h[4]) {
+    precise vec3 s = ((t.w.x * rgb(h[0]) + t.w.y * rgb(h[1])) + t.w.z * rgb(h[2])) + t.w.w * rgb(h[3]);
+    return vec3(q16rz2(s.xy), q16rz(s.z));
+}
+float err3(vec3 a, vec3 b) {
     precise float d = abs(a.x - b.x) + abs(a.y - b.y);
     precise float e = abs(a.z - b.z) + d;
     return sat(fdiv(e, 3.0));
@@ -28,28 +47,54 @@ void main() {
     float f[10];
     for (int k = 0; k < 10; ++k) f[k] = 0.0;
     if (x >= 0 && y >= 0 && x < p.W && y < p.H) {
-        int W = p.W, H = p.H;
-        vec2 uv = pixel_uv_r(x, y, W, H, p.rW, p.rH);
-        float t72 = sample_fast(Img(p.t72, p.sx, p.sy, 1), uv.x, uv.y, 0).x;   // 0x2c, 0x28, 0x20: motion chain size
-        float t24 = sample_fast(Img(p.t24, W, H, 1), uv.x, uv.y, 0).x;
-        float t16 = sample_fast(Img(p.t16, W, H, 1), uv.x, uv.y, 0).x;
+        int W = p.W, i = y * W + x;
+        vec2 uv = pixel_uv_r(x, y, W, p.H, p.rW, p.rH);
+        // 0x20, 0x28 and the empty mask 0x2c (motion chain size): the pixel itself at the same size, the middle of the 2x2 at
+        // twice; the masks t16, t24 of this size: the pixel itself (0 or 1)
+        const bool own = p.sx == W && p.sy == p.H, two = p.sx == 2 * W && p.sy == 2 * p.H;
+        const int m = own ? i : min(2 * y, p.sy - 1) * p.sx + min(2 * x, p.sx - 1);
+        vec2 u0 = mv20(p.fuv, p.k20, m), u1, u2, u3;
+        uint q0 = AT(UBuf, p.fpx, m, 2), q1, q2, q3, e0 = uint(AT(HBuf, p.bits, m, 1)), e1, e2, e3;
+        if (two) {
+            u1 = mv20(p.fuv, p.k20, m + 1), u2 = mv20(p.fuv, p.k20, m + p.sx), u3 = mv20(p.fuv, p.k20, m + p.sx + 1);
+            q1 = AT(UBuf, p.fpx, m + 1, 2), q2 = AT(UBuf, p.fpx, m + p.sx, 2), q3 = AT(UBuf, p.fpx, m + p.sx + 1, 2);
+            e1 = uint(AT(HBuf, p.bits, m + 1, 1)), e2 = uint(AT(HBuf, p.bits, m + p.sx, 1)), e3 = uint(AT(HBuf, p.bits, m + p.sx + 1, 1));
+        }
+        uvec2 h0 = lo(p.t0, x, y), h8 = lo(p.t8, x, y);
+        float t24 = float(uint(AT(HBuf, p.t24, i, 1))), t16 = float(uint(AT(HBuf, p.t16, i, 1)));
+        float t32 = unpackHalf2x16(AT(UBuf, p.t32, i, 2)).x, t40 = half1(p.t40, i), t48 = half1(p.t48, i);
+        vec2 fu, fp;
+        float t72 = float((e0 >> 2) & 1u);
+        if (own) fu = q16rz2(u0), fp = unpackHalf2x16(q0);
+        else if (two) {
+            precise vec2 a = ((0.25 * u0 + 0.25 * u1) + 0.25 * u2) + 0.25 * u3;
+            precise vec2 b = ((0.25 * unpackHalf2x16(q0) + 0.25 * unpackHalf2x16(q1)) + 0.25 * unpackHalf2x16(q2)) + 0.25 * unpackHalf2x16(q3);
+            fu = q16rz2(a), fp = q16rz2(b);
+            t72 = 0.25 * float(((e0 >> 2) & 1u) + ((e1 >> 2) & 1u) + ((e2 >> 2) & 1u) + ((e3 >> 2) & 1u));
+        } else {   // a width or height of 4 k + 2
+            int mx, my;
+            float ma, mb;
+            coord8(uv.x, p.sx, mx, ma), coord8(uv.y, p.sy, my, mb);
+            fp = bilin_at(Img(p.fpx, p.sx, p.sy, -(p.sx * 8 + 5)), mx, my, ma, mb).xy;
+            precise float w00 = (1.0 - ma) * (1.0 - mb), w01 = ma * (1.0 - mb), w10 = (1.0 - ma) * mb, w11 = ma * mb;
+            ivec4 c = clamp(ivec4(mx, my, mx + 1, my + 1), ivec4(0), ivec4(p.sx - 1, p.sy - 1, p.sx - 1, p.sy - 1));
+            precise vec2 a = ((w00 * mv20(p.fuv, p.k20, c.y * p.sx + c.x) + w01 * mv20(p.fuv, p.k20, c.y * p.sx + c.z)) + w10 * mv20(p.fuv, p.k20, c.w * p.sx + c.x)) + w11 * mv20(p.fuv, p.k20, c.w * p.sx + c.z);
+            fu = q16rz2(a);
+            precise float s = ((w00 * empty(mx, my) + w01 * empty(mx + 1, my)) + w10 * empty(mx, my + 1)) + w11 * empty(mx + 1, my + 1);
+            t72 = q16rz(s);
+        }
         precise float pr = (t72 * t24) * t16;
-        AT(FBuf, p.prod, y * W + x, 2) = qun8(sat(pr));
-        Img i0 = Img(p.t0, W, H, p.c0 != 0 ? p.c0 : 4), i8 = Img(p.t8, W, H, p.c0 != 0 ? p.c0 : 4);
-        vec4 c0 = ldv(i0, x, y), c8 = ldv(i8, x, y);
-        vec4 fp = sample_fast(Img(p.fpx, p.sx, p.sy, 2), uv.x, uv.y, 0);
-        vec4 fu = sample_fast(Img(p.fuv, p.sx, p.sy, 2), uv.x, uv.y, 0);
-        precise float u0 = uv.x + fu.x, v0 = uv.y + fu.y;
-        vec4 w0 = sample_fast(i0, u0, v0, 0);
-        precise float u8 = uv.x + fdiv(fp.x, float(p.sx)), v8 = uv.y + fdiv(fp.y, float(p.sy));
-        vec4 w8 = sample_fast(i8, u8, v8, 0);
-        float e26 = err3(w8, c0), e25 = err3(w0, c8);
-        AT(V2Buf, p.err, y * W + x, 3) = q16rz2(vec2(e25, e26));
-        float t32 = fetch(Img(p.t32, W, H, 2), x, y).x;
-        float t40 = fetch(Img(p.t40, W, H, 1), x, y).x;
-        float t48 = fetch(Img(p.t48, W, H, 1), x, y).x;
-        f[0] = t40; f[1] = luma3(c0.rgb); f[2] = e26; f[3] = t32; f[4] = t72;
-        f[5] = luma3(c8.rgb); f[6] = e25; f[7] = t16; f[8] = t48; f[9] = 1.0 - t48;
+        AT(HBuf, p.prod, i, 1) = uint16_t(roundEven(sat(pr) * 255.0));
+        precise float ua = uv.x + fu.x, va = uv.y + fu.y;
+        precise float ub = uv.x + fdiv(fp.x, float(p.sx)), vb = uv.y + fdiv(fp.y, float(p.sy));
+        Tap A = tap(ua, va), B = tap(ub, vb);
+        uvec2 ha[4] = uvec2[4](lo(p.t0, A.c.x, A.c.y), lo(p.t0, A.c.z, A.c.y), lo(p.t0, A.c.x, A.c.w), lo(p.t0, A.c.z, A.c.w));
+        uvec2 hb[4] = uvec2[4](lo(p.t8, B.c.x, B.c.y), lo(p.t8, B.c.z, B.c.y), lo(p.t8, B.c.x, B.c.w), lo(p.t8, B.c.z, B.c.w));
+        vec3 c0 = rgb(h0), c8 = rgb(h8);
+        float e26 = err3(bilin(B, hb), c0), e25 = err3(bilin(A, ha), c8);
+        AT(UBuf, p.err, i, 2) = packHalf2x16(q16rz2(vec2(e25, e26)));
+        f[0] = t40; f[1] = luma3(c0); f[2] = e26; f[3] = t32; f[4] = t72;
+        f[5] = luma3(c8); f[6] = e25; f[7] = t16; f[8] = t48; f[9] = 1.0 - t48;
     }
     // the workgroup's 8x8 tensor positions through shared memory, then out in 16-byte rows (8 positions = 768 bytes
     // in a row of the tensor; the grid is whole workgroups: 2 Wt, 2 Ht are multiples of 64)
@@ -59,9 +104,8 @@ void main() {
     barrier();
     for (uint q = gl_LocalInvocationIndex; q < 384u; q += 256u) {
         uint row = q / 48u, off = (q % 48u) * 8u, o = row * 384u + off;
-        uvec4 w = uvec4(0);
-        if (off % 48u < 40u)   // channels 40..47 are zero
-            w = uvec4(sT[o] | (sT[o + 1u] << 16), sT[o + 2u] | (sT[o + 3u] << 16), sT[o + 4u] | (sT[o + 5u] << 16), sT[o + 6u] | (sT[o + 7u] << 16));
+        uvec4 w = uvec4(sT[o] | (sT[o + 1u] << 16), sT[o + 2u] | (sT[o + 3u] << 16), sT[o + 4u] | (sT[o + 5u] << 16), sT[o + 6u] | (sT[o + 7u] << 16));
+        if (off % 48u >= 40u) w = uvec4(0);
         uint g = ((gl_WorkGroupID.y * 8u + row) * uint(p.Wt) + gl_WorkGroupID.x * 8u) * 48u + off;   // in halves
         AT(V4Buf16, p.T, g, 1) = w;
     }

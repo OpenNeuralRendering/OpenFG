@@ -14,6 +14,7 @@ layout(push_constant, scalar) uniform P {
     float mv_div, zthr, near, t;
     int depth_flag;
     float rW, rH, rmv;   // frcp(W), frcp(H), frcp(mv_div) (IEEE 1 / x in f32, from the host: uniform, not per pixel)
+    vec3 k20;   // mv20
 } p;
 
 int half_;
@@ -26,13 +27,13 @@ vec2 mvp(int X, int Y) {
     X = clamp(X, 0, p.W - 1); Y = clamp(Y, 0, p.H - 1);
     int i = 2 * (Y * p.W + X);
     if (half_ == 0) {
-        vec2 w = AT(V2Buf, p.c2p, i >> 1, 3);
+        vec2 w = mv20(p.c2p, p.k20, i >> 1);
         float vx = w.x, vy = w.y;
         precise float a = 1.0 - p.t;
         precise float mx = a * (vx * float(p.W)), my = a * (vy * float(p.H));
         return vec2(mx, my);
     }
-    vec2 w = AT(V2Buf, p.p2c, i >> 1, 3);
+    vec2 w = unpackHalf2x16(AT(UBuf, p.p2c, i >> 1, 2));
     float vx = w.x, vy = w.y;
     precise float mx = p.t * vx, my = p.t * vy;
     return vec2(mx, my);

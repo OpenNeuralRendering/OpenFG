@@ -1,0 +1,13 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// osig.comp's sigmoid of the 65536 f16 values, once (n = 0: fills tab), then read per low-res cell (lowres[..., 4]).
+#include "fg_common.glsl"
+#include "interm_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t lo, sig, tab; uint n; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (p.n == 0u) { AT(FBuf, p.tab, i, 2) = ircp(iadd(iex2(imul(h2f(i), NEG_LOG2E)), 1.0)); return; }
+    if (i < p.n) AT(FBuf, p.sig, i, 2) = AT(FBuf, p.tab, uint(AT(HBuf, p.lo, 8u * i + 4u, 1)), 2);
+}

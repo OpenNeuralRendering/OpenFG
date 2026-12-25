@@ -129,10 +129,10 @@ shared float red[(KS - 1) * R * NB * 8 * 32];
 #define LROWS (TROWS + 2)
 shared uvec4 lds[LROWS * 18 * LPS / 8];
 #if UPIN == 1
-// the half-resolution input under the tile, loaded once; up2 then reads it from here
-#define HR (SG * R / 2 + 4)
-#define HW 13
-shared uvec4 ldh[HR * HW * LPS / 8];
+// up2 in two steps: the rows of the half-resolution input under the tile, interpolated in x once for the output rows that share
+// them, then in y (the same f16 operations in the same order)
+#define HR (SG * R / 2 + 2)
+shared uvec4 ldh[HR * 18 * LPS / 8];
 #endif
 #endif
 layout(local_size_x = 32 * SG) in;
@@ -324,6 +324,19 @@ void axis(int d, int n, out int i0, out int i1, out float16_t w0, out float16_t 
 }
 #endif
 
+#if UPIN == 1
+// 8 channels c.. of pixel (yy, xx), inside the image, as packed f16
+uvec4 up_ld(int yy, int xx, int Wi, int c, int coff) {
+#if VEC
+    return U4Buf(pc.x + uint64_t((yy * Wi + xx) * pc.ics + coff + c) * 2ul).v[0];
+#else
+    float16_t v[8];
+    load8(yy, xx, yy + 1, Wi, c, coff, v);
+    return uvec4(packFloat2x16(f16vec2(v[0], v[1])), packFloat2x16(f16vec2(v[2], v[3])), packFloat2x16(f16vec2(v[4], v[5])), packFloat2x16(f16vec2(v[6], v[7])));
+#endif
+}
+#endif
+
 void loadA(int yy, int xx, int c, int coff, out float16_t v[8]) {
 #if UPIN == 3
     // DL2 k_initial_merge as the input: [e1 4 | e2 4 | e0 1 | t] (x = e0)
@@ -397,39 +410,34 @@ void main() {
     int ob0 = int(gl_WorkGroupID.y) * NB, pad = 1;
 #if UPIN == 1
     {
-        int Hi = pc.H / 2, Wi = pc.W / 2, hy0 = yb0 / 2 - 1, hx0 = x0 / 2 - 1;
-        for (int i = int(gl_LocalInvocationIndex); i < HR * HW * (LDS / 8); i += 32 * SG) {
-            int hp = i / (LDS / 8), c8 = i % (LDS / 8);
-            float16_t v[8];
-            load8(hy0 + hp / HW, hx0 + hp % HW, Hi, Wi, c8 * 8, coff, v);
-            ldh[hp * (LPS / 8) + c8] = uvec4(packFloat2x16(f16vec2(v[0], v[1])), packFloat2x16(f16vec2(v[2], v[3])),
-                                             packFloat2x16(f16vec2(v[4], v[5])), packFloat2x16(f16vec2(v[6], v[7])));
+        int Hi = pc.H / 2, Wi = pc.W / 2, hy0 = yb0 / 2 - 1;
+        for (int i = int(gl_LocalInvocationIndex); i < HR * 18 * (LDS / 8); i += 32 * SG) {
+            int hp = i / (LDS / 8), c8 = i % (LDS / 8), yy = hy0 + hp / 18, xx = x0 + hp % 18 - 1, xa, xb;
+            if (yy < 0 || yy >= Hi || xx < 0 || xx >= pc.W || c8 * 8 >= pc.I) continue;
+            float16_t w0, w1;
+            axis(xx, Wi, xa, xb, w0, w1);
+            uvec4 a = up_ld(yy, xa, Wi, c8 * 8, coff), b = up_ld(yy, xb, Wi, c8 * 8, coff), q;
+            [[unroll]] for (int e = 0; e < 4; ++e) {
+                precise f16vec2 s = w0 * unpackFloat2x16(a[e]) + w1 * unpackFloat2x16(b[e]);
+                q[e] = packFloat2x16(s);
+            }
+            ldh[hp * (LPS / 8) + c8] = q;
         }
         barrier();
         for (int i = int(gl_LocalInvocationIndex); i < LROWS * 18 * (LDS / 8); i += 32 * SG) {
             int px = i / (LDS / 8), c8 = i % (LDS / 8), yy = yb0 + px / 18 - 1, xx = x0 + px % 18 - 1;
-            float16_t v[8];
-            [[unroll]] for (int e = 0; e < 8; ++e) v[e] = float16_t(0.0);
-            if (yy >= 0 && yy < pc.H && xx >= 0 && xx < pc.W) {
-                int ya, yb, xa, xb;
-                float16_t wy0, wy1, wx0, wx1;
-                axis(yy, Hi, ya, yb, wy0, wy1);
-                axis(xx, Wi, xa, xb, wx0, wx1);
-                ya -= hy0, yb -= hy0, xa -= hx0, xb -= hx0;
-                float16_t a[8], b[8], cc[8], d[8];
-                unpack8(ldh[(ya * HW + xa) * (LPS / 8) + c8], a);
-                unpack8(ldh[(ya * HW + xb) * (LPS / 8) + c8], b);
-                unpack8(ldh[(yb * HW + xa) * (LPS / 8) + c8], cc);
-                unpack8(ldh[(yb * HW + xb) * (LPS / 8) + c8], d);
-                [[unroll]] for (int e = 0; e < 8; ++e) {
-                    precise float16_t top = wy0 * (wx0 * a[e] + wx1 * b[e]);
-                    precise float16_t bot = wy1 * (wx0 * cc[e] + wx1 * d[e]);
-                    precise float16_t q = top + bot;
-                    v[e] = q;
+            uvec4 q = uvec4(0u);
+            if (yy >= 0 && yy < pc.H && xx >= 0 && xx < pc.W && c8 * 8 < pc.I) {
+                int ya, yb;
+                float16_t w0, w1;
+                axis(yy, Hi, ya, yb, w0, w1);
+                uvec4 a = ldh[((ya - hy0) * 18 + px % 18) * (LPS / 8) + c8], b = ldh[((yb - hy0) * 18 + px % 18) * (LPS / 8) + c8];
+                [[unroll]] for (int e = 0; e < 4; ++e) {
+                    precise f16vec2 s = w0 * unpackFloat2x16(a[e]) + w1 * unpackFloat2x16(b[e]);
+                    q[e] = packFloat2x16(s);
                 }
             }
-            lds[(px * LPS + c8 * 8) / 8] = uvec4(packFloat2x16(f16vec2(v[0], v[1])), packFloat2x16(f16vec2(v[2], v[3])),
-                                                 packFloat2x16(f16vec2(v[4], v[5])), packFloat2x16(f16vec2(v[6], v[7])));
+            lds[(px * LPS + c8 * 8) / 8] = q;
         }
     }
 #elif UPIN == 4

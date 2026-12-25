@@ -71,7 +71,7 @@ void main() {
         int ix = mv_index(u, p.mW), iy = mv_index(v, p.mH);
         vec3 P_ = unpack_mv(p.mvp, ix, iy), C_ = unpack_mv(p.mvc, ix, iy);
         int stc = p.stc != 0 ? p.stc : 4;
-        Img c0 = Img(p.c0, p.W, p.H, stc), c1 = Img(p.c1, p.W, p.H, stc), aux = Img(p.aux, p.mW, p.mH, 2);
+        Img c0 = Img(p.c0, p.W, p.H, stc), c1 = Img(p.c1, p.W, p.H, stc), aux = Img(p.aux, p.mW, p.mH, -(p.mW * 8 + 5));
         vec4 a0 = ldv(c0, x, y), b0 = ldv(c1, x, y);
         precise float ua = u + C_.x, va = v + C_.y, ub = u + P_.x, vb = v + P_.y;
         vec4 aw = sample_fast(c0, ua, va, 0), bw = sample_fast(c1, ub, vb, 0);
@@ -83,7 +83,11 @@ void main() {
             bw2[c] = pfma(fp, db, bw[c]);
         }
         vec4 wt, aux0;
-        sample2(Img(p.wts, p.mW, p.mH, 2), aux, u, v, wt, aux0);
+        sample2(aux, aux, u, v, wt, aux0);
+        int wx, wy;
+        float wa, wb;
+        coord2(u, v, p.mW, p.mH, wx, wy, wa, wb);
+        wt = vec4(bilin_h2(p.wts, p.mW, p.mH, wx, wy, wa, wb), 0.0, 1.0);   // the weights are f16 x 2 (wbw.comp)
         vec4 auxa = sample_fast(aux, ua, va, 0), auxb = sample_fast(aux, ub, vb, 0);
         for (int c = 0; c < 3; ++c) {
             precise float da = aw2[c] - a0[c], db = bw2[c] - b0[c];

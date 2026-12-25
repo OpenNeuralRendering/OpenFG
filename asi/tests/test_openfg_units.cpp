@@ -43,9 +43,9 @@ void expect(bool cond, const char* name) {
 
 void test_embedded_shaders() {
     expect(ofg::has_embedded_shaders(), "has_embedded_shaders() == true");
-    const char* req[] = {"fill4", "fill32", "ingest", "pack_out", "blend_lite", "downsample", "downsample4",
-                         "imp", "linz", "p2c_scatter", "unpack", "close", "comb", "prod", "top", "pushstep",
-                         "q16", "scatter3d", "initmask", "dl1_input", "dl1_output", "interm_scatter", "wbw",
+    const char* req[] = {"fill4", "fill32", "ingest", "pack_a", "blend_lite", "blend_lite_raw", "blend_lite_8", "blend_lite_mix", "downsample_tex", "downsample4_tex",
+                         "taps", "imp_lz", "linz", "p2c_scatter", "unpack", "close_pull", "block", "push",
+                         "scatter3d", "initmask", "dl1_input", "dl1_output", "interm_splat", "wbw",
                          "setm", "mfit", "msolve"};
     bool all_ok = true;
     for (const char* k : req) {
