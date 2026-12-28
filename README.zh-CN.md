@@ -2,13 +2,19 @@
 
 [English](README.md) | [Português (Brasil)](README.pt-BR.md) | 简体中文
 
+> **本项目已结束。** 最后一个版本是 0.1.5，于 2026 年 12 月发布。它仍可使用和下载，但已无人维护：不会再有修复，也不会支持新的驱动或游戏，
+> issue 和 pull request 可能得不到回复。
+>
+> 代码是以 GPL-3.0-or-later 发布的自由软件。欢迎 fork：请保留许可证和署名，并使用你自己的名称。请从 [BUILDING.md](BUILDING.md) 开始，
+> 另见[已知问题](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/KNOWN-ISSUES.md)和[未来的驱动](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md)（英文）。
+
 > 本中文说明由非母语者撰写，尚未经过母语者审校。如有不准确或不自然之处，欢迎指正。
 
 OpenFG 在 AMD Radeon RX 9000 系列显卡（RDNA4）上运行 NVIDIA DLSS Frame Generation（帧生成，DLSS-G），所有 kernel 均
 为从零编写。它是 OpenNR 项目的帧生成运行时：游戏开启 DLSS Frame Generation 时，由 OptiScaler 把画面交给 OpenFG。
 RX 7000 系列显卡和 RDNA3 / RDNA 3.5 核显为实验性支持。
 
-**状态：** 0.1.4，2026-12-24 发布。通过 Proton 运行的 Linux 为实验性支持。
+**状态：** 0.1.5，最后一个版本，2026 年 12 月。通过 Proton 运行的 Linux 为实验性支持。
 
 Copyright (c) 2026 OpenNR。许可证：GPL-3.0-or-later（见[许可证](#许可证)）。
 
@@ -19,7 +25,8 @@ Discord：<https://discord.gg/2Tvt9KNWTt> · Ko-fi：<https://ko-fi.com/T6T213OV
 - **显卡**：RX 9000 系列（RDNA4）。RX 7000 系列和 RDNA3 / RDNA 3.5 核显为实验性支持，使用单独的一套 kernel
   （`openfg\net-gfx11\`）；已在四台机器上生成正确的帧（两块 RX 7900 XTX、一块 RX 7800 XT、一台 Radeon 8060S）。
   RX 6000 及更早的显卡不支持。
-- **驱动**：较新的 AMD Adrenalin 驱动。目前尚未规定最低版本。在 Linux 上使用 Mesa 的 RADV：见
+- **驱动**：较新的 AMD Adrenalin 驱动（使用 26.11.2 和 26.12.1 开发和测试）。比本版本更新的驱动请见
+  [FUTURE-DRIVERS.md](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md)（英文）。在 Linux 上使用 Mesa 的 RADV：见
   [OpenNR on Linux](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/docs/LINUX.md)（英文）。
 - **游戏**：支持 DLSS Frame Generation（Streamline）的 D3D12 游戏；在 OpenNR 版 OptiScaler 中也支持 D3D11（通过其
   D3D12 桥接）和 Vulkan（实验性）。
@@ -121,6 +128,8 @@ LoadAsiPlugins=true`。`OpenFG.asi` 是之前版本的插件，用于 OptiScaler
 - 本仓库及其发布包中不含任何 NVIDIA 二进制文件、权重或提取出的 kernel。
 
 ## 编译
+
+[BUILDING.md](BUILDING.md) 列出所有选项、其他 kernel 集和测试方法。[DEVELOPMENT.md](DEVELOPMENT.md) 讲解代码结构，供想继续开发的人参考（均为英文）。
 
 需要 Visual Studio 2026（MSVC）、CMake 3.24 或更新版本、Vulkan SDK（用于 `glslangValidator` 和 `dxc`）以及带 NumPy 的
 Python 3。

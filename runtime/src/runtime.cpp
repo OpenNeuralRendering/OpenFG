@@ -131,7 +131,9 @@ uint32_t cdiv(uint32_t a, uint32_t k) { return (a + (1u << k) - 1) >> k; }   // 
 struct TexD {
     Img img;
     uint32_t w = 0, h = 0, raw = 0;
+    uint32_t usage = 0;   // Vulkan host: VkImageUsageFlags, 0 when the host does not say (vk_usage)
     Fmt f = F_NONE;
+    void* d3d = nullptr;   // ID3D12Resource*
 };
 
 // views.glsl: an Img code with kView is game_in[address], format | xfer << 8
@@ -149,6 +151,7 @@ struct Slot {
     bool reset = false, valid = false;
     TexD tex[kViewIn];  // by V_*: the host's textures; with keep they are read when the real frame is made
     void* list = nullptr;   // keep: the list that must be on
+    uint32_t live = 0;      // bits V_*: the inputs not copied by frame_inputs (keep: all; late)
     bool est = false;   // no matrices from the host: ClipToPrevClip estimated from depth + MVs (mfit)
     bool has_ui() const { return fu != F_NONE || fh != F_NONE; }   // UI given, or estimated from the HUD-less
 };
@@ -162,6 +165,7 @@ struct OfgContext {
     std::unique_ptr<Gpu> gpu;
     bool vk = false;               // the Vulkan host (OfgCreateVk): OfgTexture.resource is an OfgVkImage*, state a VkImageLayout
     void* vk_device = nullptr;     // its VkDevice (OfgDestroyNow)
+    bool vk_usage = false;         // OfgVkDevice.image_usage
     VkHostGpu* vkd3d = nullptr;    // Proton: gpu on vkd3d-proton's VkDevice, the textures D3D12 resources read as its images
     std::unique_ptr<Net> net, net2;
     std::map<std::string, Kernel> k;
@@ -213,13 +217,14 @@ struct OfgContext {
         int c_col = 0;   // s0e: c_st (f16), or RGBA8 with alpha 255 = UI (the same values) from an 8-bit backbuffer / HUD-less
     } st[2];
     int ds_flags = 0;   // the downsample's `flags` this frame
-    // bits V_*: the game's textures read and stored into through views, D3D12 only (OFG_DIRECT: tests, A/B)
+    // bits V_*: the game's textures read and stored into through views (OFG_DIRECT: tests, A/B)
     int direct = 0;
     uint32_t nout = 0;   // outputs stored through views in this recording
     // preset C: the downsample decodes a 10-bit / FP16 / RGB9E5 backbuffer and HUD-less itself, no ingest into f32. (Its
     // HUD-less bilinear at a pixel's centre is that pixel while the values are finite: not FP16 taken as is)
     bool ds_view = false;   // the downsample's *_v kernel
     bool wide_in(Fmt f, uint32_t w, uint32_t h, int x) const { return !A && w == W && h == H && (rgb10(f) || f == F_RGB9E5 || (f == F_RGBA16F && x)); }
+    bool wide_ui(const Slot& s) const { return !A && s.uw == W && s.uh == H && (rgb10(s.fu) || s.fu == F_RGBA16F); }   // its alpha read as given
     int xf_bb() const { return hdr ? hdr_x : hdr10 ? 5 : 0; }
     // a float HUD-less beside an scRGB/HDR backbuffer is linear float too; other formats are taken as the backbuffer's encoding
     int xf_hl(Fmt f) const { return hdr && (f == F_RGBA16F || f == F_RGBA32F || f == F_R11G11B10F || f == F_RGB9E5) ? hdr_x : hdr10 && rgb10(f) ? 5 : 0; }
@@ -315,13 +320,13 @@ struct OfgContext {
         if (vk) {
             auto* v = static_cast<const OfgVkImage*>(t.resource);
             d.img = {reinterpret_cast<void*>(uintptr_t(v->image)), t.state, v->format}, d.w = v->width, d.h = v->height, d.raw = v->format;
-            d.f = fmt_of_vk(v->format);
+            d.f = fmt_of_vk(v->format), d.usage = vk_usage ? v->usage : 0;
         } else {
 #ifdef _WIN32
             auto* r = static_cast<ID3D12Resource*>(t.resource);
             D3D12_RESOURCE_DESC rd = r->GetDesc();
             d.img = vkd3d ? vkd3d->d3d12_image(r, t.state) : Img{r, t.state, uint32_t(rd.Format)};
-            d.w = uint32_t(rd.Width), d.h = rd.Height, d.raw = uint32_t(rd.Format);
+            d.d3d = r, d.w = uint32_t(rd.Width), d.h = rd.Height, d.raw = uint32_t(rd.Format);
             d.f = fmt_of(rd.Format);
 #endif
         }
@@ -367,13 +372,14 @@ struct OfgContext {
     uint32_t view_fmt(const TexD& t, int v) const;
     uint32_t slot_view(const Slot& s, int v) const;
     bool low8(const Slot& s, bool rc, bool hl_view) const;
-    void in_bufs(const Slot& s);
+    void in_bufs(const Slot& s, uint32_t skip);
+    uint32_t late_views(const Slot& s, uint32_t late) const;
     void frame_inputs(void* cl, uint32_t slot, const OfgFrameInputs& in);
     bool generate(void* cl, uint32_t slot, const OfgGenerateDesc& d, OfgAfterFrameFn after = nullptr, void* user = nullptr);
     bool generate_indexed(void* cl, uint32_t slot, const OfgTexture& bb, const OfgTexture& out, uint32_t k, uint32_t n);
     bool begin_pair(void* cl, uint32_t slot, const OfgTexture& bb, uint32_t n);
     void close_pair();
-    void hold(const OfgTexture& out);
+    void hold(const OfgTexture& bb, const OfgTexture& out);
     bool pair_open = false, pair_hist = false;   // a real frame made, its generated frames still coming
     uint32_t pair_n = 0, pair_si = 0, cur_ring = 0;
     // UI recomposition of this pair (blend_lite uirc; 0 off): as the DLL with recomposition, the DL1Net then works on the
@@ -471,8 +477,8 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
             throw std::invalid_argument("the kernels in " + text(spv) + " are not this build's (" + x.name + ".spv " + (d.empty() ? "missing" : "differs") +
                                         "): the runtime and its kernel folder must come from the same package");
     }
-#ifdef _WIN32
     std::wstring cache;
+#ifdef _WIN32
     if (ci.cache_dir && *ci.cache_dir) cache = ci.cache_dir;
     else {
         PWSTR la = nullptr;
@@ -483,7 +489,7 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
 
     auto t0 = std::chrono::steady_clock::now();
     std::string e;
-    if (vk) {   // the game's device: no compiler device of our own (it would go through the host's Vulkan hooks)
+    if (vk) {   // the game's device; one of our own only where the host lets it through its Vulkan hooks (own_instance)
         // a layer host's own instance functions (the trailing fields), else the loader's
         const bool chain = vd->size >= offsetof(OfgVkDevice, instance) + sizeof(vd->instance) && vd->get_instance_proc_addr;
         const VkInst vi = vk_inst(chain ? vd->get_instance_proc_addr : nullptr, chain ? vd->instance : nullptr);
@@ -497,8 +503,14 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
             throw std::invalid_argument("GPU " + (real.name.empty() ? std::string(pp.properties.deviceName) : real.name) + " is not an AMD Radeon");
         snprintf(info.gpu_name, sizeof info.gpu_name, "%s", real.name.empty() ? pp.properties.deviceName : real.name.c_str());
         vk_device = vd->device;
+        vk_usage = vd->size >= offsetof(OfgVkDevice, image_usage) + sizeof vd->image_usage && vd->image_usage == 1;
         auto g = std::make_unique<VkHostGpu>();
         if (!g->init(vi, vd->physical_device, vd->device, vd->get_device_proc_addr, e)) throw std::invalid_argument("Vulkan host: " + e);
+        if (vd->size >= offsetof(OfgVkDevice, own_instance) + sizeof(vd->own_instance) && vd->own_instance && id.deviceLUIDValid) {
+            const bool apart = g->compile_apart(id.deviceLUID, cache, e);
+            log(apart ? 0 : 1, "OpenFG: Vulkan host, kernels compiled %s%s", apart ? "apart from the game's driver profile" : "under the game's driver profile: ",
+                apart ? "" : e.c_str());
+        }
         gpu = std::move(g);
 #ifdef _WIN32
     } else if (VkHostGpu::is_vkd3d(dev)) {
@@ -560,19 +572,20 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
 
     // buffers (fg_gpu.py build(), preset C)
     const uint64_t F = uint64_t(W) * H, Hf = uint64_t(hw) * hh, Lf = uint64_t(lw) * lh;
-    // in_bb / in_hl / in_ui: made at their first use (an 8-bit backbuffer or HUD-less of the frame size is read as
-    // copied, and without a UI texture path C only needs the 4-byte UI words): 44 bytes a pixel less in the usual case
-    mk("in_depth", F * 4), mk("in_mv", F * 8), mk("M", 256), mk("mfit_part", kMfitGroups * 77 * 4);
+    // in_* (f32 copies), bb_raw, out_raw: made at their first use, most frames read and write the textures in place (in_bufs and
+    // below make the ones this host will use); s0e takes 4 bytes a pixel while the state is 8-bit (begin_pair)
+    mk("M", 256), mk("mfit_part", kMfitGroups * 77 * 4);
     for (auto& x : st) {
-        x.s0e = gpu->create(F * 8), x.s11 = gpu->create(Lf * 8), x.s13 = gpu->create((Lf + 1) / 2 * 4);
+        x.s0e = gpu->create(F * (!A && is8(fout) ? 4 : 8)), x.s11 = gpu->create(Lf * 8), x.s13 = gpu->create((Lf + 1) / 2 * 4);
         x.s14 = gpu->create(Lf * 4), x.s07 = gpu->create((Lf + 1) / 2 * 4), x.s15 = gpu->create((Lf + 1) / 2 * 4), x.s21 = gpu->create(Hf * 4);
         x.s23 = gpu->create((Hf + 1) / 2 * 4), x.lz = gpu->create(Hf * 4);
     }
-    const uint64_t raw = uint64_t(pitch_of(W, F_RGBA16F)) * H;
+    const uint64_t raw = uint64_t(pitch_of(W, fout)) * H;
     for (auto [nm, sz] : std::initializer_list<std::pair<const char*, uint64_t>>{
-             {"r_12", (Lf + 1) / 2 * 4}, {"taps", (hw + hh) * 12ull}, {"r_20", Hf * 8}, {"keys", Hf * 8}, {"p2c", Hf * 4}, {"bits", (Hf + 1) / 2 * 4}, {"flags", (Hf + 1) / 2 * 4},
-             {"T", uint64_t(Wt) * Ht * 48 * 2}, {"r_18", (Lf + 1) / 2 * 4}, {"r_16", Lf * 4}, {"r_17", Lf * 4}, {"k25", Hf * 8},
-             {"k26", Hf * 8}, {"r_1f", Hf * 4}, {"dl1_out", uint64_t(Wt) * Ht * 16 * 4}, {"out_raw", raw}, {"bb_raw", raw}})
+             {"r_12", (Lf + 1) / 2 * 4}, {"taps", (hw + hh) * 12ull}, {"r_20", Hf * 8}, {"p2c", Hf * 4}, {"bits", (Hf + 1) / 2 * 4}, {"flags", (Hf + 1) / 2 * 4},
+             {"T", std::max(uint64_t(Wt) * Ht * 48 * 2, Hf * 8)},   // also p2c_scatter's keys, read by unpack before dl1_input writes T
+             {"r_18", (Lf + 1) / 2 * 4}, {"r_16", Lf * 4}, {"r_17", Lf * 4}, {"k25", Hf * 8},
+             {"k26", Hf * 8}, {"r_1f", Hf * 4}})
         mk(nm, sz);
     // pyramid buffers of the Prev2Curr pull / push (fg_gpu.py: L1..L(ps+3), PG*, Lsp, PF1..PF(ps-1)); the rest of it stays in
     // the shared memory of close and block
@@ -617,14 +630,17 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     else names.insert(names.end(), {d2 == 4 ? "downsample4_tex" : "downsample_tex", "blend_lite", "blend_lite_raw", "blend_lite_8", "blend_lite_mix"});
 #ifdef _WIN32
     auto* const d3 = dynamic_cast<D3dGpu*>(gpu.get());
-    if (d3) {   // a first start (no cache) builds these beside the network; fill32 is the first load's
-        std::vector<std::filesystem::path> spvs;
-        for (auto& n : names) {
-            if (n != "fill32") spvs.push_back(spv / (n + ".spv"));
-            if (A || n != "pack_a") spvs.push_back(spv / (n + "_v.spv"));
-        }
-        d3->precompile(std::move(spvs));
+#endif
+    auto* const vh = dynamic_cast<VkHostGpu*>(gpu.get());
+    // a first start (no cache) builds these beside the network, but the first load's (fill32, or fill4 on Vulkan)
+    std::vector<std::filesystem::path> spvs;
+    for (auto& n : names) {
+        if (n != (vh ? "fill4" : "fill32")) spvs.push_back(spv / (n + ".spv"));
+        if (!vh && (A || n != "pack_a")) spvs.push_back(spv / (n + "_v.spv"));
     }
+    if (vh) vh->precompile(std::move(spvs));
+#ifdef _WIN32
+    if (d3) d3->precompile(std::move(spvs));
 #endif
     net = std::make_unique<Net>(*gpu, netdir);
     net->wh = std::move(wts.wh);
@@ -638,38 +654,55 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
         net2->bind("e0", B("pm"), int(hl), int(wl), 1), net2->bind("e1", B("pa"), int(hl), int(wl), 4), net2->bind("e2", B("pb"), int(hl), int(wl), 4);
         net2->prepare(true);
     }
+    if (vh) vh->precompiled();
 #ifdef _WIN32
     if (d3) d3->precompiled();
 #endif
     for (auto& n : names) K(n.c_str());
-#ifdef _WIN32
-    if (auto* g = d3) {
+    {
         const char* ev = getenv("OFG_DIRECT");
         direct = ev ? atoi(ev) & 63 : 63;
-        std::string why = direct ? g->init_views(spv / "views_check_v.spv") : "turned off (OFG_DIRECT=0)";
-        if (!why.empty()) direct = 0;
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{DXGI_FORMAT(view_fmt({{}, W, H, raw_bb, fout}, V_OUT))};
-        if (!fs.Format || FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) || !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
-            direct &= ~(1 << V_OUT);
-        log(0, "OpenFG: %s%s%s", direct ? "the game's textures through views" : "the game's textures copied: ", why.c_str(), direct && !on(V_OUT) ? ", the generated frame copied" : "");
-        if (direct) K(A ? "downsample_a_tex_v" : d2 == 4 ? "downsample4_tex_v" : "downsample_tex_v"), K("imp_lz_v");
-        if (on(V_OUT) && A) K("pack_a_v");
-        else if (on(V_OUT)) K("blend_lite_v"), K("blend_lite_raw_v"), K("blend_lite_8_v"), K("blend_lite_mix_v");
-    }
+        std::string why = !direct ? "turned off (OFG_DIRECT=0)" : vk && !vk_usage ? "the host does not give their usage" : "";
+#ifdef _WIN32
+        if (why.empty() && d3) why = d3->init_views(spv / "views_check_v.spv");
+        else
 #endif
+        if (why.empty()) why = static_cast<VkHostGpu&>(*gpu).init_views();
+        if (!why.empty()) direct = 0;
+        const uint32_t of = view_fmt({{}, W, H, raw_bb, VK_IMAGE_USAGE_STORAGE_BIT, fout}, V_OUT);
+#ifdef _WIN32
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{DXGI_FORMAT(of)};
+        if (of && !vk && (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) || !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)))
+            direct &= ~(1 << V_OUT);
+#endif
+        if (!of) direct &= ~(1 << V_OUT);
+        log(0, "OpenFG: %s%s%s", direct ? "the game's textures through views" : "the game's textures copied: ", why.c_str(), direct && !on(V_OUT) ? ", the generated frame copied" : "");
+        names.clear();
+        if (direct) names = {A ? "downsample_a_tex_v" : d2 == 4 ? "downsample4_tex_v" : "downsample_tex_v", "imp_lz_v"};
+        if (on(V_OUT) && A) names.push_back("pack_a_v");
+        else if (on(V_OUT)) names.insert(names.end(), {"blend_lite_v", "blend_lite_raw_v", "blend_lite_8_v", "blend_lite_mix_v"});
+        if (vh) {
+            spvs.clear();
+            for (auto& n : names) spvs.push_back(spv / (n + ".spv"));
+            vh->precompile(std::move(spvs)), vh->precompiled();
+        }
+        for (auto& n : names) K(n.c_str());
+    }
+    if (!view_fmt({{}, W, H, raw_bb, VK_IMAGE_USAGE_SAMPLED_BIT, fout}, V_BB)) mk("bb_raw", raw);
+    if (!on(V_OUT)) mk("out_raw", raw);
     // the inputs the host expects: their slot copies and the first real frame's input buffers made now, not while the
     // host's list records the first frames (59 MB each at 1440p, tens of ms on a full VRAM)
     if (ci.size >= offsetof(OfgCreateInfo, render_height) + sizeof ci.render_height) {
         TexD t[4];
-        for (int i = 0; i < 4; ++i) t[i].f = fmt_raw(ci.inputs[i].format), t[i].w = ci.inputs[i].width, t[i].h = ci.inputs[i].height;
+        for (int i = 0; i < 4; ++i) t[i].f = fmt_raw(ci.inputs[i].format), t[i].w = ci.inputs[i].width, t[i].h = ci.inputs[i].height, t[i].usage = VK_IMAGE_USAGE_SAMPLED_BIT;
         Slot d;
         for (int i = 0; i < 4; ++i) t[i].raw = ci.inputs[i].format;
         d.tex[V_DEP] = t[0], d.tex[V_MV] = t[1], d.tex[V_HL] = t[2], d.tex[V_UI] = t[3];
         describe(d, t[0], t[1], t[2], t[3], ci.render_width, ci.render_height);
         if (d.fd != F_NONE && d.fm != F_NONE && d.dw && d.dh && d.mw && d.mh) {
             uint32_t skip = 0;
-            if (ci.size >= offsetof(OfgCreateInfo, inputs_keep) + sizeof ci.inputs_keep && ci.inputs_keep)
-                for (int v = V_HL; v < V_OUT; ++v) skip |= uint32_t(slot_view(d, v) != 0) << v;
+            const bool keep = ci.size >= offsetof(OfgCreateInfo, inputs_keep) + sizeof ci.inputs_keep && ci.inputs_keep;
+            skip = keep ? late_views(d, ~0u) : ci.size >= offsetof(OfgCreateInfo, inputs_late) + sizeof ci.inputs_late ? late_views(d, ci.inputs_late) : 0;
             for (auto& s : slots) slot_bufs(s, d, skip);
             for (auto& x : st) {
                 if (A || d.fh == F_NONE) continue;
@@ -678,7 +711,7 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
                 else if (!rcm || low8(d, rcm, false)) ensure(x.hlr, uint64_t(pitch_of(W, F_RGBA8)) * H);
                 else if (mk("bb_alt", raw); is8(d.fu)) ensure(x.uir, uint64_t(pitch_of(d.uw, d.fu)) * d.uh);
             }
-            in_bufs(d);
+            in_bufs(d, skip);
         }
     }
     auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -690,6 +723,12 @@ void OfgContext::create(const OfgCreateInfo& ci, const OfgVkDevice* vd) {
     log(0, "OpenFG ready (%s): %ux%u, preset %c, %s, pipelines %u cached / %u built, %.0f ms%s%s", OFG_RUNTIME_VERSION, W, H, A ? 'A' : 'C', info.gpu_name, gpu->cache_hits(),
         gpu->cache_misses(), ms, vk ? ", Vulkan host" : vkd3d ? ", vkd3d-proton interop" : d3d && !d3d->rs_on_pso() ? ", PSOs without root signature" : "",
         d3d && !d3d->compiler_made() ? ", no Vulkan compiler device" : "");
+    if (vk) {
+        auto* g = static_cast<VkHostGpu*>(gpu.get());
+        g->compile_done();
+        if (const std::string& w = g->apart_error(); !w.empty())
+            log(1, "OpenFG: Vulkan host, kernels compiled under the game's driver profile from some point on: %s", w.c_str());
+    }
 }
 
 static bool invert4(const float m[16], float out[16]) {
@@ -747,33 +786,50 @@ std::vector<TexCopy> OfgContext::slot_copies(const Slot& s, uint32_t skip) const
     return c;
 }
 
-// the DXGI format of a view of t whose texels are what the kernels decode from a copy of it, as V_*; 0: none (sRGB, unorm
-// depth: those are copied) or turned off
-uint32_t OfgContext::view_fmt(const TexD& t, int v) const {
+// the DXGI format of a view of a texture of format f whose texels are what the kernels decode from a copy of it, as V_*; 0: none
+// (sRGB, unorm depth: those are copied)
 #ifdef _WIN32
-    if (!on(v)) return 0;
-    const DXGI_FORMAT f = DXGI_FORMAT(t.raw);
-    if (auto* r = static_cast<ID3D12Resource*>(t.img.res)) {
-        const D3D12_RESOURCE_DESC d = r->GetDesc();
-        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 ||
-            (v == V_OUT ? !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) : d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return 0;
-    }
+static uint32_t dxgi_view(DXGI_FORMAT f, int v) {
     if (v == V_DEP) {
         if (f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_R32_TYPELESS || f == DXGI_FORMAT_D32_FLOAT) return DXGI_FORMAT_R32_FLOAT;
         if (f == DXGI_FORMAT_R32G8X24_TYPELESS || f == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || f == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
             return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
         return f == DXGI_FORMAT_R16_FLOAT ? f : 0;
     }
-    if (f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return v == V_UI ? 0 : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS) return DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (v == V_MV) return f == DXGI_FORMAT_R16G16_FLOAT || f == DXGI_FORMAT_R16G16_TYPELESS ? DXGI_FORMAT_R16G16_FLOAT : 0;   // RG32F: copied
     if (f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_TYPELESS) return DXGI_FORMAT_R8G8B8A8_UNORM;
     if (f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_TYPELESS) return DXGI_FORMAT_B8G8R8A8_UNORM;
-    if (v == V_UI) return 0;
     if (f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS) return DXGI_FORMAT_R10G10B10A2_UNORM;
-    if (f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && v != V_OUT) return f;
-#endif
-    return 0;
+    return f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && v != V_OUT && v != V_UI ? f : 0;
 }
+#endif
+
+// that of t, 0 also when turned off; the Vulkan host's: the image's own VkFormat
+uint32_t OfgContext::view_fmt(const TexD& t, int v) const {
+    if (!on(v)) return 0;
+    if (vk) {
+        if (!(t.usage & (v == V_OUT ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT))) return 0;
+        const bool rgba16 = t.raw == VK_FORMAT_R16G16B16A16_SFLOAT, u8 = t.raw == VK_FORMAT_R8G8B8A8_UNORM || t.raw == VK_FORMAT_B8G8R8A8_UNORM;
+        const bool ok = v == V_DEP  ? t.raw == VK_FORMAT_R32_SFLOAT || t.raw == VK_FORMAT_D32_SFLOAT || t.raw == VK_FORMAT_D32_SFLOAT_S8_UINT || t.raw == VK_FORMAT_R16_SFLOAT
+                        : v == V_MV ? t.raw == VK_FORMAT_R16G16_SFLOAT   // RG32F: copied
+                        : v == V_UI ? u8 || rgba16 || t.raw == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                                    : u8 || rgba16 || t.raw == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || (v != V_OUT && t.raw == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+        return ok ? t.raw : 0;
+    }
+#ifdef _WIN32
+    if (auto* r = static_cast<ID3D12Resource*>(t.d3d)) {
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 ||
+            (v == V_OUT ? !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) : d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return 0;
+    }
+    const uint32_t f = dxgi_view(DXGI_FORMAT(t.raw), v);
+    return vkd3d && t.d3d && !vkd3d->viewable(t.img, t.raw, f) ? 0 : f;
+#else
+    return 0;
+#endif
+}
+
 
 // view_fmt of input v of s, 0 also when the chain reads it through the ingest
 uint32_t OfgContext::slot_view(const Slot& s, int v) const {
@@ -782,7 +838,7 @@ uint32_t OfgContext::slot_view(const Slot& s, int v) const {
     if (v == V_DEP) return s.dw <= W && s.dh <= H && !f32_in ? view_fmt(s.tex[v], v) : 0;
     if (v == V_MV) return s.mw == std::min(s.dw, W) && s.mh == std::min(s.dh, H) && !f32_in ? view_fmt(s.tex[v], v) : 0;
     if (v == V_HL) return s.fh != F_NONE && col(s.fh, s.hw, s.hh, xf_hl(s.fh)) ? view_fmt(s.tex[v], v) : 0;
-    return s.fu != F_NONE && is8(s.fu) && s.uw == W && s.uh == H ? view_fmt(s.tex[v], v) : 0;
+    return (is8(s.fu) && s.uw == W && s.uh == H) || wide_ui(s) ? view_fmt(s.tex[v], v) : 0;
 }
 
 // the downsample itself writes this frame's 8-bit low (into State::hlr, with the UI's alpha): its texture is not copied, or
@@ -794,12 +850,27 @@ bool OfgContext::low8(const Slot& s, bool rc, bool hl_view) const {
 }
 
 // the frame-size buffers begin_pair takes for a slot like s (made there too when missing)
-void OfgContext::in_bufs(const Slot& s) {
+void OfgContext::in_bufs(const Slot& s, uint32_t skip) {
     const uint64_t F = uint64_t(W) * H;
     const bool wb = wide_in(fout, W, H, xf_bb()), wh = wide_in(s.fh, s.hw, s.hh, xf_hl(s.fh));
     if (!is8(fout) && !wb) mk("in_bb", F * 16);
     if (s.fh != F_NONE && !(is8(s.fh) && s.hw == W && s.hh == H) && !wh) mk("in_hl", F * 16);
-    if (s.fu != F_NONE && !(is8(s.fu) && s.uw == W && s.uh == H)) mk("in_ui", F * 16);
+    if (s.fu != F_NONE && !(is8(s.fu) && s.uw == W && s.uh == H) && !wide_ui(s)) mk("in_ui", F * 16);
+    if (!(skip >> V_DEP & 1) && (hq_thr > 0.f || s.fd != F_R32F || s.dw > W || s.dh > H)) mk("in_depth", F * 4);
+    if (!(skip >> V_MV & 1) && (hq_thr > 0.f || s.fm != F_RG16F || s.mw != std::min(s.dw, W) || s.mh != std::min(s.dh, H))) mk("in_mv", F * 8);
+}
+
+// OfgFrameInputs.late / OfgCreateInfo.inputs_late: the V_* bits of those a view can take; one texture given twice is copied
+uint32_t OfgContext::late_views(const Slot& s, uint32_t late) const {
+    const uint32_t want = (late & OFG_LATE_DEPTH ? 1u << V_DEP : 0) | (late & OFG_LATE_MV ? 1u << V_MV : 0) | (late & OFG_LATE_HUDLESS ? 1u << V_HL : 0) |
+                          (late & OFG_LATE_UI ? 1u << V_UI : 0);
+    uint32_t r = 0;
+    for (int v = V_HL; v < V_OUT; ++v) {
+        bool twice = false;
+        for (int u = V_HL; u < V_OUT; ++u) twice |= u != v && s.tex[v].img.res && s.tex[u].img.res == s.tex[v].img.res;
+        if ((want >> v & 1) && !twice && slot_view(s, v)) r |= 1u << v;
+    }
+    return r;
 }
 
 void OfgContext::frame_inputs(void* cl, uint32_t si, const OfgFrameInputs& in) {
@@ -811,20 +882,21 @@ void OfgContext::frame_inputs(void* cl, uint32_t si, const OfgFrameInputs& in) {
     if (!s.fd || s.fm == F_NONE) throw std::invalid_argument("depth / MV format not supported: " + std::to_string(dt.raw) + " / " + std::to_string(mt.raw));
     s.tex[V_DEP] = dt, s.tex[V_MV] = mt, s.tex[V_HL] = h, s.tex[V_UI] = u;
     s.list = in.size >= offsetof(OfgFrameInputs, keep) + sizeof in.keep && in.keep ? cl : nullptr;
-    if (!s.list) {
+    bool zero = true;
+    for (float v : in.clip_to_prev_clip) zero &= v == 0.f;
+    s.est = zero && est_m;
+    s.live = s.list ? ~0u : in.size >= offsetof(OfgFrameInputs, late) + sizeof in.late ? late_views(s, in.late) : 0;
+    if (const auto c = slot_copies(s, s.live); !s.list && !c.empty()) {
         prof_add(Gpu::kSlots - 1, true);
         gpu->bind(cl, Gpu::kSlots - 1);
-        slot_bufs(s, s);
-        gpu->copy_textures_to_buffers(slot_copies(s));
+        slot_bufs(s, s, s.live);
+        gpu->copy_textures_to_buffers(c);
         gpu->unbind();
     }
     s.mvs[0] = in.mv_scale[0], s.mvs[1] = in.mv_scale[1];
-    bool zero = true;
-    for (float v : in.clip_to_prev_clip) zero &= v == 0.f;
     for (int i = 0; i < 16; ++i) s.M[i] = zero ? (i % 5 == 0 ? 1.f : 0.f) : in.clip_to_prev_clip[i];
     bool zi = true;
     for (float v : in.prev_clip_to_clip) zi &= v == 0.f;
-    s.est = zero && est_m;
     if (zero || zi) {
         if (!invert4(s.M, s.Mi))
             for (int i = 0; i < 16; ++i) s.Mi[i] = i % 5 == 0 ? 1.f : 0.f;
@@ -846,7 +918,7 @@ void OfgContext::real_frame(const Slot& s) {
 
     if (history == 0) {   // 0x3a680: ClearFloat4 of 0x1, 0x7, 0xa, 0x9; the rest of the state zero (fg_gpu.py --from0)
         p.c_col = c_st, sig_ok = false;
-        fill(p.s0e, uint64_t(W) * H * 2, 0x38003800u, 0x3C000000u, 0x38003800u, 0x3C000000u);   // (0.5, 0.5, 0, 1) in f16
+        if (A) fill(p.s0e, uint64_t(W) * H * 2, 0x38003800u, 0x3C000000u, 0x38003800u, 0x3C000000u);   // (0.5, 0.5, 0, 1) in f16; the downsample of C has it (prev8 2)
         fill(p.s11, Lf * 2, 0, 0, 0, 0), fill(p.s13, (Lf + 1) / 2, 0, 0, 0, 0), fill(p.s14, Lf, 0, 0, 0, 0);
         const uint32_t h = 0x38003800u;
         fill(p.s07, (Lf + 1) / 2, h, h, h, h), fill(p.s15, (Lf + 1) / 2, 0, 0, 0, 0), fill(p.s21, Hf, 0, 0, 0, 0), fill(p.s23, (Hf + 1) / 2, 0x10001, 0x10001, 0x10001, 0x10001);
@@ -882,7 +954,7 @@ void OfgContext::real_frame(const Slot& s) {
         run(d2 == 4 ? ds_view ? "downsample4_tex_v" : "downsample4_tex" : ds_view ? "downsample_tex_v" : "downsample_tex", gdiv(W, 32), gdiv(H, 32), 1,
             PC().a(pair_rc ? a_hl : a_bb).a(pair_rc ? a_bb : a_hl).a(a_ui).a(p.s0e).a(c.s0e).a(ds_flags & 8 ? c.hlr : c.s0f).a(c.s11).a(B("r_12")).a(c.s13).i(int(W)).i(int(H)).i(jw).i(jh)
                 .f(invW).f(invH).i(pair_rc ? c_hl : c_bb).i(pair_rc ? c_bb : c_hl).i(c_ui).i(c_st).i(s.fu != F_NONE ? 1 : 0).i(c_lo).i(ds_flags).f(ui_thr).f(pw)
-                .i(p.c_col != c_st).i(c.c_col != c_st));
+                .i(history == 0 ? 2 : p.c_col != c_st).i(c.c_col != c_st));
     k20[0] = s.mvs[0], k20[1] = s.mvs[1], k20[2] = c_mv < 0 || (c_mv >= kView && s.fm != F_RG32F) ? 1.f : 0.f;
     // 5. InputMvecProcessing, and the linear depth the generated frames' interm_splat reads (near 1, depth_flag 1)
     if (history == 0 || tap_rw != rw || tap_rh != rh)
@@ -891,12 +963,12 @@ void OfgContext::real_frame(const Slot& s) {
                                .f(s.mvs[0]).f(s.mvs[1]).f(1.0f).i(inv).i(c_dep).i(c_mv).i(k20[2] != 0.f));
     gpu->views_done();
     // 6. ClearUintMax (just before: its keys still in the cache) and EstimatePrev2CurrScatter
-    run("clear64", gdiv(uint32_t(Hf), 256), 1, 1, PC().a(B("keys")).u(uint32_t(Hf)).u(0x7FFFFFFFu).u(0x7FFFFFFFu));
+    run("clear64", gdiv(uint32_t(Hf), 256), 1, 1, PC().a(B("T")).u(uint32_t(Hf)).u(0x7FFFFFFFu).u(0x7FFFFFFFu));
     const float offx = float(1.0 / rw), offy = float(1.0 / rh);
-    run("p2c_scatter", g16(hw, hh), PC().a(B("r_20")).a(c.s21).a(B("keys")).a(c.s23).a(Ma).i(iw).i(ih).f(offx).f(offy)
+    run("p2c_scatter", g16(hw, hh), PC().a(B("r_20")).a(c.s21).a(B("T")).a(c.s23).a(Ma).i(iw).i(ih).f(offx).f(offy)
                                        .f(double(H) * H / 900.0).f(double(H) * H / 10000.0).f(1.0f).i(inv).f(1.0 / hw).f(1.0 / hh).f(k20[0]).f(k20[1]).f(k20[2]));
     // Prev2CurrUnpackPull, its closing with the pull levels L1..L4
-    run("unpack", g16(hw, hh), PC().a(B("r_20")).a(p.s21).a(p.s23).a(B("keys")).a(B("p2c")).a(B("bits")).a(Mia).i(iw).i(ih)
+    run("unpack", g16(hw, hh), PC().a(B("r_20")).a(p.s21).a(p.s23).a(B("T")).a(B("p2c")).a(B("bits")).a(Mia).i(iw).i(ih)
                                   .f(offx).f(offy).f(40.0f).f(1.0f).f(600.0f).i(inv).f(1.0 / hw).f(1.0 / hh).f(k20[0]).f(k20[1]).f(k20[2]));
     auto L = [&](uint32_t kk) -> Buffer& { return b.at("L" + std::to_string(kk)); };
     run("close_pull", g16(hw, hh), PC().a(B("bits")).a(B("p2c")).a(B("flags")).a(L(1)).a(L(2)).a(L(3)).a(L(4)).i(iw).i(ih));
@@ -970,8 +1042,8 @@ void OfgContext::gen_frame(int k, int N, const OfgTexture& out) {
     const int rc = pair_rc;
     info.ui_recompose_active = rc ? 1 : 0;
     const uint32_t pitch = pitch_of(W, fout);
-    uint64_t dst = B("out_raw").addr;
     const uint32_t vf = on(V_OUT) ? view_fmt(tex(out), V_OUT) : 0;
+    uint64_t dst = vf ? 0 : mk("out_raw", uint64_t(pitch) * H).addr;
     const bool a8 = A && !vf && is8(fout);   // preset A writes an 8-bit output itself
     if (A) gen_a(t, B(a8 ? "out_raw" : "gout8"), a8 ? pitch : W * 4, a8 && fout == F_BGRA8);
     if (vf) gpu->view_out(img(out), nout, vf), dst = 1 + nout++;
@@ -1024,7 +1096,7 @@ void OfgContext::gen_a(float t, const Buffer& o8, uint32_t pitch, bool bgr) {
 }
 
 // The real-frame half of slot si on cl (ring slot bound, first stamps taken): false when the slot has no inputs (the
-// caller holds the backbuffer then). bb_raw holds the backbuffer afterwards.
+// caller holds the backbuffer then).
 bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt, uint32_t n) {
     Slot& s = slots[si % OFG_SLOTS];
     const TexD bb = tex(bbt);
@@ -1061,13 +1133,13 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt, uint32
         if (o.list && (&o != &s || o.list != cl)) o.valid = false;
     auto copy = [&](std::vector<TexCopy> c, bool with_bb) {
         if (with_bb) {
-            if (b.count("bb_alt")) std::swap(B("bb_raw"), B("bb_alt"));   // the previous frame's is its state's low
-            c.push_back({bb.img, &B("bb_raw"), bp, W, H});
+            Buffer& x = mk("bb_raw", uint64_t(bp) * H);
+            if (b.count("bb_alt")) std::swap(x, B("bb_alt"));   // the previous frame's is its state's low
+            c.push_back({bb.img, &x, bp, W, H});
         }
         if (!c.empty()) gpu->copy_textures_to_buffers(c);
     };
-    if (!s.valid) {   // no inputs for this frame: hold (copy the backbuffer), and the next pair starts over
-        copy({}, true);
+    if (!s.valid) {   // no inputs for this frame: hold, and the next pair starts over
         history = 0;
         return false;
     }
@@ -1079,17 +1151,18 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt, uint32
     if (s.reset || (last_presence >= 0 && (presence != last_presence || (pair_rc != 0) != (last_rc != 0)))) history = 0;
     last_presence = presence, last_rc = pair_rc;
     ds_flags = 0;
-    // what is read in place: the backbuffer (unless hold() needs its copy) and, with keep, the inputs; a texture given twice
+    // what is read in place: the backbuffer and, with keep, the inputs; a texture given twice
     // is either copied or read in place, not both
-    uint32_t vf[V_OUT] = {history > 0 ? view_fmt(bb, V_BB) : 0}, skip = 0;
-    for (int v = V_HL; v < V_OUT && s.list; ++v) vf[v] = slot_view(s, v);
+    uint32_t vf[V_OUT] = {view_fmt(bb, V_BB)}, skip = 0;
+    for (int v = V_HL; v < V_OUT; ++v) vf[v] = s.live >> v & 1 ? slot_view(s, v) : 0;
     for (int v = 0; v < V_OUT; ++v)
         for (int u = 0; u < V_OUT; ++u)
             if (vf[v] && !vf[u] && s.tex[u].img.res == s.tex[v].img.res) vf[v] = 0, v = 0, u = -1;
     for (int v = 0; v < V_OUT; ++v)
         if (vf[v]) skip |= 1u << v, gpu->view_in(s.tex[v].img, uint32_t(v), vf[v]);
-    if (s.list) slot_bufs(s, s, skip);
-    copy(s.list ? slot_copies(s, skip) : std::vector<TexCopy>{}, !vf[V_BB]);
+    skip |= ~s.live;   // copied by frame_inputs
+    slot_bufs(s, s, skip);
+    copy(slot_copies(s, skip), !vf[V_BB]);
     // backbuffer, HUD-less and UI for the Downsample: 8-bit textures of the frame size are read as copied (the
     // shader decodes them as the ingest does); others go through the ingest into f32
     auto code8 = [](Fmt f, uint32_t pitch) { return -int((pitch / 4) * 8 + (f == F_BGRA8 ? 2u : 1u)); };
@@ -1106,6 +1179,7 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt, uint32
     else ingest(s.hl, s.fh, pitch_of(s.hw, s.fh), s.hw, s.hh, mk("in_hl", uint64_t(W) * H * 16), W, H, 4, xh), a_hl = B("in_hl").addr, c_hl = 4;
     if (vf[V_UI]) a_ui = V_UI, c_ui = kView | int(s.fu);
     else if (s.fu != F_NONE && is8(s.fu) && s.uw == W && s.uh == H) a_ui = s.ui.addr, c_ui = code8(s.fu, pitch_of(s.uw, s.fu));
+    else if (wide_ui(s)) a_ui = s.ui.addr, c_ui = codew(s.fu, pitch_of(s.uw, s.fu), 0);
     else if (s.fu != F_NONE) ingest(s.ui, s.fu, pitch_of(s.uw, s.fu), s.uw, s.uh, mk("in_ui", uint64_t(W) * H * 16), W, H, 4), a_ui = B("in_ui").addr, c_ui = 4;
     else ds_flags = s.fh != F_NONE && ui_thr > 0.f ? 2 : 4, a_ui = 0, c_ui = 0;   // UI alpha from the HUD-less (path C) or none
     // blend_lite's low (0x2 / 0xf). Without a HUD-less that is the backbuffer, whose colours s0e holds; an 8-bit texture of the
@@ -1115,12 +1189,13 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt, uint32
     c.c_low = c_st, c.ua = 0, c.c_ua = 0;
     const int cc = pair_rc ? c_hl : c_bb;
     c.c_col = !A && (cc < 0 || (cc >= kView && is8(Fmt(cc & 255)))) && n <= 3 ? -int(W * 8 + 1) : c_st;   // blend_lite unpacks it: past 3 generated that costs more than the downsample saves
+    ensure(c.s0e, uint64_t(W) * H * (c.c_col == c_st ? 8 : 4));
     if (!A) {
         ds_flags |= 1;
         if (!pair_rc && s.fh == F_NONE) c.low = c.s0e.addr, c.c_low = c.c_col;
         else if (low8(s, pair_rc != 0, vf[V_HL] != 0)) ensure(c.hlr, uint64_t(W) * H * 4), c.low = c.hlr.addr, c.c_low = -int(W * 8 + 1), ds_flags |= 8;
         else if (!pair_rc && is8(s.fh) && a_hl == s.hl.addr) c.low = a_hl, c.c_low = c_hl, std::swap(s.hl, c.hlr);
-        else if (pair_rc && is8(fout) && (!(pair_rc & 4) || a_ui == s.ui.addr)) {
+        else if (pair_rc && is8(fout) && (!(pair_rc & 4) || (is8(s.fu) && a_ui == s.ui.addr))) {
             c.low = a_bb, c.c_low = c_bb, mk("bb_alt", B("bb_raw").size);
             if (pair_rc & 4) c.ua = a_ui, c.c_ua = c_ui, std::swap(s.ui, c.uir);
         } else ensure(c.s0f, uint64_t(W) * H * 8), c.low = c.s0f.addr, ds_flags &= ~1;
@@ -1132,10 +1207,10 @@ bool OfgContext::begin_pair(void* cl, uint32_t si, const OfgTexture& bbt, uint32
     const bool f32_in = s.est || hq_thr > 0.f;
     if (vf[V_DEP]) a_dep = V_DEP, c_dep = kView | int(s.fd);
     else if (s.fd == F_R32F && s.dw == rw && s.dh == rh && !f32_in) a_dep = s.depth.addr, c_dep = -int(pitch_of(s.dw, s.fd) / 4 * 8 + 4);
-    else ingest(s.depth, s.fd, pitch_of(s.dw, s.fd), s.dw, s.dh, B("in_depth"), rw, rh, 1), a_dep = B("in_depth").addr, c_dep = 0;
+    else ingest(s.depth, s.fd, pitch_of(s.dw, s.fd), s.dw, s.dh, mk("in_depth", uint64_t(W) * H * 4), rw, rh, 1), a_dep = B("in_depth").addr, c_dep = 0;
     if (vf[V_MV]) a_mv = V_MV, c_mv = kView | int(s.fm);
     else if (s.fm == F_RG16F && s.mw == rw && s.mh == rh && !f32_in) a_mv = s.mv.addr, c_mv = -int(pitch_of(s.mw, s.fm) / 4 * 8 + 5);
-    else ingest(s.mv, s.fm, pitch_of(s.mw, s.fm), s.mw, s.mh, B("in_mv"), rw, rh, 2), a_mv = B("in_mv").addr, c_mv = 0;
+    else ingest(s.mv, s.fm, pitch_of(s.mw, s.fm), s.mw, s.mh, mk("in_mv", uint64_t(W) * H * 8), rw, rh, 2), a_mv = B("in_mv").addr, c_mv = 0;
     mv_rw = rw, mv_rh = rh, mv_s[0] = s.mvs[0], mv_s[1] = s.mvs[1];
     Slot sc = s;
     sc.dw = rw, sc.dh = rh;
@@ -1158,8 +1233,9 @@ void OfgContext::close_pair() {
     if (pair_hist) ++info.interpolated;
 }
 
-void OfgContext::hold(const OfgTexture& out) {
-    gpu->copy_buffer_to_texture(B("bb_raw"), pitch_of(W, fout), img(out), W, H);
+void OfgContext::hold(const OfgTexture& bb, const OfgTexture& out) {
+    const Img a = img(bb), o = img(out);
+    if (a.res != o.res) gpu->copy_texture(a, o, W, H);
 }
 
 bool OfgContext::generate(void* cl, uint32_t si, const OfgGenerateDesc& d, OfgAfterFrameFn after, void* user) {
@@ -1172,7 +1248,7 @@ bool OfgContext::generate(void* cl, uint32_t si, const OfgGenerateDesc& d, OfgAf
     const bool started = begin_pair(cl, si, d.backbuffer, d.count);
     for (uint32_t i = 0; i < d.count; ++i) {
         if (started && pair_hist) gen_frame(int(i + 1), int(d.count), d.outputs[i]);
-        else hold(d.outputs[i]);
+        else hold(d.backbuffer, d.outputs[i]);
         if (started) gpu->stamp();
         if (after) {   // vkd3d-proton: the host's D3D12 commands outside the interop
             gpu->settle();
@@ -1203,7 +1279,7 @@ bool OfgContext::generate_indexed(void* cl, uint32_t si, const OfgTexture& bbt, 
         const bool started = begin_pair(cl, si, bbt, n);
         pair_n = n, pair_si = si % OFG_SLOTS;
         if (started && pair_hist) gen_frame(1, int(n), out), made = true;
-        else hold(out);
+        else hold(bbt, out);
         if (started) gpu->stamp(), stamp_counts[cur_ring] = gpu->queries();
         gpu->unbind();
     } else {
@@ -1215,11 +1291,7 @@ bool OfgContext::generate_indexed(void* cl, uint32_t si, const OfgTexture& bbt, 
             history = 0;
         }
         if (pair_open && pair_hist && pair_n == n) gen_frame(int(k), int(n), out), made = true;
-        else {   // no pair for this frame: the backbuffer given now
-            Buffer& x = B("out_raw");   // bb_raw may be the open pair's
-            gpu->copy_textures_to_buffers({{img(bbt), &x, pitch_of(W, fout), W, H}});
-            gpu->copy_buffer_to_texture(x, pitch_of(W, fout), img(out), W, H);
-        }
+        else hold(bbt, out);   // no pair for this frame: the backbuffer given now
         gpu->unbind();
     }
     info.last_count = n;
@@ -1324,7 +1396,7 @@ OFG_API OfgResult OfgPrepareVkDevice(void* physical_device, uint32_t instance_ap
 
 OFG_API OfgResult OfgPrepareVkDeviceChain(const OfgVkDevice* vk, uint32_t instance_api_version, const void* create_info, void* out,
                                           void** setup) {
-    if (!vk || vk->size < sizeof(OfgVkDevice) || !vk->get_instance_proc_addr) return OFG_BAD_ARGS;
+    if (!vk || vk->size < offsetof(OfgVkDevice, own_instance) || !vk->get_instance_proc_addr) return OFG_BAD_ARGS;
     return prepare(vk_inst(vk->get_instance_proc_addr, vk->instance), vk->physical_device, instance_api_version, create_info, out, setup);
 }
 

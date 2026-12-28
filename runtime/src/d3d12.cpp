@@ -15,6 +15,7 @@
 
 #include "fnv.hpp"
 #include "gpu.hpp"
+#include "selftest_mark.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -170,6 +171,12 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
         if (it == e.end() || std::search(it + 1, e.end(), k, k + n) != e.end()) throw std::runtime_error(std::string("ELF: one ") + (key + 1) + " expected");
         return size_t(it - e.begin()) + n;
     };
+    // a layout newer than the one this knows is refused here, before the driver or the GPU sees the ELF
+    const size_t ver = find("\xae" "amdpal.version", 15);
+    need(ver, 3);
+    if (e[ver] != 0x92 || e[ver + 1] != 3 || (e[ver + 2] > 6 && !driver_path("trust")))
+        throw std::runtime_error("PAL metadata version " + std::to_string(e[ver + 1]) + "." + std::to_string(e[ver + 2]) +
+                                 ", 3.6 expected: this driver is newer than OpenFG");
     size_t t = find("\xb0.spill_threshold", 17);
     need(t, 3);
     const uint32_t thr = e[t] < 0x80 ? e[t] : e[t] == 0xcc ? e[t + 1] : e[t] == 0xcd ? uint32_t(e[t + 1] << 8 | e[t + 2]) : 0;
@@ -204,7 +211,12 @@ std::vector<uint8_t> patch_elf(const std::vector<uint8_t>& vk) {
     i += 3;
     for (uint32_t s = 0; s < n; ++s) {
         need(i, 1);
-        if (e[i] == 0xce) { need(i, 5), i += 5; continue; }
+        if (e[i] == 0xce) {
+            const uint32_t x = _byteswap_ulong(uint32_t(rd(i + 1, 4)));
+            if (x != 0xffffffff && x != 0x10000000 && x != 0x10000002 && x != 0x10000006) throw std::runtime_error("ELF: unknown user data in the reg map");
+            i += 5;
+            continue;
+        }
         uint8_t v = e[i];
         if (v >= 0x80) throw std::runtime_error("ELF: reg map entry is not a fixint");
         if (v >= 1 && v <= 3) e[i] = uint8_t(62 + (v - 1));
@@ -527,6 +539,21 @@ void D3dGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img
     if (prof_) settle(), stamp("copy_b2t");
 }
 
+void D3dGpu::copy_texture(const Img& a, const Img& b, uint32_t w, uint32_t h) {
+    auto *src = static_cast<ID3D12Resource*>(a.res), *dst = static_cast<ID3D12Resource*>(b.res);
+    const D3D12_RESOURCE_BARRIER bar[2] = {transition(src, D3D12_RESOURCE_STATES(a.state), D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                           transition(dst, D3D12_RESOURCE_STATES(b.state), D3D12_RESOURCE_STATE_COPY_DEST)};
+    for (auto& x : bar)
+        if (x.Transition.StateBefore != x.Transition.StateAfter) pend(x);
+    settle();
+    const D3D12_TEXTURE_COPY_LOCATION from = sub0(src), to = sub0(dst);
+    const D3D12_BOX box{0, 0, 0, w, h, 1};
+    cl_->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    for (auto& x : bar)
+        if (x.Transition.StateBefore != x.Transition.StateAfter) pend(undo(x));
+    if (prof_) settle(), stamp("copy_t2t");
+}
+
 // The ELFs read set 0 at the low 32 bits in its user data entry with the high bits of their own code address, 32 bytes a
 // view: the convention of the driver's own descriptor tables, so a shader-visible heap fits (as OpenSR's D3dGpu::init_views,
 // OpenRR's D3dDevice::init). Not bound with SetDescriptorHeaps: the game's list keeps its own heaps.
@@ -553,9 +580,13 @@ std::string D3dGpu::init_views(const std::filesystem::path& check_spv) {
     auto it = verdicts.find(key);
     if (it == verdicts.end()) {
         std::string why;
+        SelfTestMark mark(cache_, dev_, L"views");
+        if (mark.left) return "their check never ended on this driver; to try it again delete " + text(mark.run);
         try {
             views_check(check_spv);
+            mark.passed = true;
         } catch (const std::exception& e) {
+            mark.stuck = stuck_;
             if (stuck_ || FAILED(dev_->GetDeviceRemovedReason())) throw;
             why = e.what();
         }
@@ -785,7 +816,7 @@ std::vector<uint8_t> D3dGpu::elf_of(const std::filesystem::path& spv_path, uint3
 // the debug layer flags every Dispatch, docs/D3D12-DEBUG.md). Not documented as such, so the first load runs fill32
 // built that way and checks what it wrote; anything else and every PSO comes from CreateComputePipelineFromElf.
 Kernel D3dGpu::load(const std::filesystem::path& spv_path, uint32_t subgroup) {
-    if (desc_ < 0) desc_ = !getenv("OFG_ELF_ONLY") && desc_works(spv_path.parent_path() / "fill32.spv");   // env: tests, A/B
+    if (desc_ < 0) desc_ = desc_works(spv_path.parent_path() / "fill32.spv");
     if (desc_ == 1) {
         try {
             return load_elf(spv_path, subgroup, true);
@@ -798,15 +829,24 @@ Kernel D3dGpu::load(const std::filesystem::path& spv_path, uint32_t subgroup) {
 // Only a PSO the driver refuses is an answer; a list that does not finish or a removed device is thrown (the readback was
 // never written, and nothing more of ours should run).
 bool D3dGpu::desc_works(const std::filesystem::path& fill32_spv) {
+    SelfTestMark mark(cache_, dev_);
+    if (mark.left) throw std::runtime_error("the self-test never ended on this driver; to try it again delete " + text(mark.run));
     try {
-        Kernel k = load_elf(fill32_spv, 0, true);
-        destroy(k);
-    } catch (const std::exception&) {
-        return false;
+        bool with = !getenv("OFG_ELF_ONLY");   // env: tests, A/B
+        if (with) try {
+            Kernel k = load_elf(fill32_spv, 0, true);
+            destroy(k);
+        } catch (const std::exception&) {
+            with = false;
+        }
+        with = with && fill_check(fill32_spv, true);
+        if (!with && !fill_check(fill32_spv, false)) throw std::runtime_error("pipeline checks failed: wrong output with and without root signature");   // no ELF path that works
+        mark.passed = true;
+        return with;
+    } catch (...) {
+        mark.stuck = stuck_;
+        throw;
     }
-    if (fill_check(fill32_spv, true)) return true;
-    if (!fill_check(fill32_spv, false)) throw std::runtime_error("pipeline checks failed: wrong output with and without root signature");   // no ELF path that works
-    return false;
 }
 
 bool D3dGpu::fill_check(const std::filesystem::path& fill32_spv, bool desc) {

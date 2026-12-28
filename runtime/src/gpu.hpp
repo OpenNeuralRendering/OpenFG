@@ -55,6 +55,7 @@ struct Buffer {
 struct Kernel {
     void* pso = nullptr;   // ID3D12PipelineState* / VkPipeline
     std::string name;
+    bool views = false;    // Vulkan: a *_v kernel (its pipeline layout has set 0)
 };
 
 // a host texture: ID3D12Resource* + D3D12_RESOURCE_STATES, or VkImage + VkImageLayout + VkFormat; bpp: bytes a texel
@@ -82,18 +83,26 @@ struct RealAdapterInfo {
 };
 RealAdapterInfo query_real_adapter_info(const uint8_t luid[8]);
 
-// A Vulkan device on the same adapter that only compiles: SPIR-V -> the driver's pipeline ELF.
+struct PipeBin {
+    std::vector<uint8_t> key, data;
+};
+
+// A Vulkan device on the same adapter that only compiles: SPIR-V -> the driver's pipeline ELF, or (binaries) its
+// VK_KHR_pipeline_binary for another device whose driver key is pipeline_key().
 class VkCompiler {
 public:
     VkCompiler();
     ~VkCompiler();
-    bool init(const uint8_t luid[8], std::string& err);
+    bool init(const uint8_t luid[8], std::string& err, bool binaries = false);
+    std::vector<uint8_t> pipeline_key();
+    std::vector<PipeBin> pipeline_binaries(const std::filesystem::path& spv_path, uint32_t subgroup);
     std::vector<uint8_t> pipeline_elf(const std::filesystem::path& spv_path, uint32_t subgroup);
     std::string name, driver_info;
     uint32_t driver_version = 0;
     bool coopmat = false;
 
 private:
+    void* pipeline(const std::filesystem::path& spv_path, uint32_t subgroup, uint32_t flags, const void* next = nullptr);
     struct Impl;
     std::unique_ptr<Impl> p_;
 };
@@ -139,6 +148,8 @@ public:
     virtual void copy_textures_to_buffers(const std::vector<TexCopy>& c) = 0;
     // buffer rows `pitch` apart -> texture (0, 0) w x h, the texture to a copy state and back
     virtual void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) = 0;
+    // the w x h texels at (0, 0), between formats a copy takes; both textures to a copy state and back
+    virtual void copy_texture(const Img& src, const Img& dst, uint32_t w, uint32_t h) = 0;
 
     // for the next dispatches of a *_v kernel: game_in[i] / game_out[i] = tex as DXGI format fmt; views_done() gives the
     // textures their own state back; settle(): every state back now (the host records next)
@@ -189,6 +200,7 @@ public:
 
     void copy_textures_to_buffers(const std::vector<TexCopy>& c) override;
     void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) override;
+    void copy_texture(const Img& src, const Img& dst, uint32_t w, uint32_t h) override;
 
     // the descriptor heap and the check that the *_v kernels read and store the bits through it; not empty: why not
     std::string init_views(const std::filesystem::path& check_spv);
@@ -250,6 +262,12 @@ public:
     ~VkHostGpu() override;
     // vi: the instance-level functions; phys / dev: VkPhysicalDevice / VkDevice; gdpa: PFN_vkGetDeviceProcAddr (null: vi's)
     bool init(const VkInst& vi, void* phys, void* dev, void* gdpa, std::string& err);
+    // after init: the kernels compiled on a device of an instance of ours (luid: the GPU's), not on the game's under the
+    // driver's profile for that game (Red Dead Redemption 2's turns the compiler's loop unrolling off: 0.5 -> 2.8 ms). cache:
+    // the folder their binaries are kept in (empty: none), the instance is made at the first one missing there
+    bool compile_apart(const uint8_t luid[8], const std::wstring& cache, std::string& err);
+    const std::string& apart_error() const;   // why it stopped at some kernel, the rest on the game's device
+    void compile_done();   // our device goes, before OfgCreateVk returns: the host lets it past its hooks only until then
     // Proton: the D3D12 device is vkd3d-proton's. init_vkd3d takes its VkDevice; bind() then takes the game's
     // ID3D12GraphicsCommandList and records into it through vkd3d-proton's interop, d3d12_image() gives a D3D12 texture
     // as vkd3d-proton's image (VkImage, the layout of `state`, its VkFormat). note: features vkd3d-proton did not enable
@@ -271,6 +289,9 @@ public:
     void upload(const Buffer& b, const void* src, uint64_t size, uint64_t off = 0) override;   // at the next bind
     void download(const Buffer& b, void* dst, uint64_t size, uint64_t off = 0) override;       // not offered (throws)
     Kernel load(const std::filesystem::path& spv_path, uint32_t subgroup = 0) override;
+    // as D3dGpu's: the pipelines built on other threads until precompiled(), then load() hands them out
+    void precompile(std::vector<std::filesystem::path> spvs);
+    void precompiled();
     void destroy(Kernel& k) override;
     void dispatch(const Kernel& k, const void* push, uint32_t push_size, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) override;
     void barrier() override;
@@ -278,8 +299,18 @@ public:
 
     void copy_textures_to_buffers(const std::vector<TexCopy>& c) override;
     void copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const Img& tex, uint32_t w, uint32_t h) override;
+    void copy_texture(const Img& src, const Img& dst, uint32_t w, uint32_t h) override;
+
+    // set 0 of the *_v kernels; not empty: why not (the device was made without the features). view_in / view_out take a
+    // DXGI format under vkd3d-proton (viewable: its image of a texture of format raw can be seen as that), else the VkFormat
+    std::string init_views();
+    static bool viewable(const Img& tex, uint32_t raw, uint32_t dxgi);
+    void view_in(const Img& tex, uint32_t i, uint32_t fmt) override;
+    void view_out(const Img& tex, uint32_t i, uint32_t fmt) override;
+    void views_done() override;
 
 private:
+    void view(const Img& tex, uint32_t i, uint32_t fmt, bool out);
     struct Impl;
     std::unique_ptr<Impl> p_;
 };

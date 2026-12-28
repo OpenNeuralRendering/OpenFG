@@ -2,11 +2,19 @@
 
 [English](README.md) | Português (Brasil) | [简体中文](README.zh-CN.md)
 
+> **Este projeto acabou.** A última versão é a 0.1.5, lançada em dezembro de 2026. Ela continua funcionando e pode ser baixada,
+> mas ninguém a mantém: não haverá correções nem suporte a drivers ou jogos novos, e issues e pull requests podem ficar
+> sem resposta.
+>
+> O código é software livre sob a GPL-3.0-or-later. Forks são bem-vindos: mantenha a licença e os créditos, e use um nome
+> seu. Comece pelo [BUILDING.md](BUILDING.md). Veja também os [problemas conhecidos](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/KNOWN-ISSUES.md)
+> e os [drivers futuros](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md) (em inglês).
+
 O OpenFG roda o DLSS Frame Generation (DLSS-G) da NVIDIA em placas AMD Radeon RX 9000 (RDNA4), com kernels escritos do
 zero. É o runtime de geração de quadros do projeto OpenNR: quando um jogo liga o DLSS Frame Generation, o OptiScaler
 entrega os quadros ao OpenFG. Placas RX 7000 e gráficos integrados RDNA3 / RDNA 3.5 são experimentais.
 
-**Estado:** 0.1.4, lançado em 24/12/2026. O Linux pelo Proton é experimental.
+**Estado:** 0.1.5, a última versão, dezembro de 2026. O Linux pelo Proton é experimental.
 
 Copyright (c) 2026 OpenNR. Licença: GPL-3.0-or-later (veja [Licença](#licença)).
 
@@ -17,7 +25,8 @@ Discord: <https://discord.gg/2Tvt9KNWTt> · Ko-fi: <https://ko-fi.com/T6T213OVFE
 - **Placa**: uma RX 9000 (RDNA4). Placas RX 7000 e gráficos RDNA3 / RDNA 3.5 são experimentais, com um conjunto de
   kernels próprio (`openfg\net-gfx11\`); deram quadros corretos em quatro máquinas (duas RX 7900 XTX, uma RX 7800 XT e
   uma Radeon 8060S). RX 6000 e placas mais antigas não são suportadas.
-- **Driver**: um driver AMD Adrenalin atual. Ainda não há versão mínima definida. No Linux, o RADV do Mesa: veja
+- **Driver**: um driver AMD Adrenalin atual (feito e testado com o 26.11.2 e o 26.12.1). Para drivers mais
+  novos que esta versão, veja o [FUTURE-DRIVERS.md](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/FUTURE-DRIVERS.md) (em inglês). No Linux, o RADV do Mesa: veja
   [OpenNR no Linux](https://github.com/MatheusFerreiraS/OpenNR-OptiScaler/blob/dlss-neural-rendering/docs/LINUX.pt-BR.md).
 - **Jogo**: um jogo com DLSS Frame Generation (Streamline). D3D12; no OptiScaler OpenNR também D3D11 (pela ponte D3D12
   dele) e Vulkan (experimental).
@@ -124,6 +133,9 @@ Jogado no Cyberpunk 2077 (no nosso fork e no plugin) e no Neverness to Everness 
 - Nenhum binário, peso ou kernel extraído da NVIDIA está neste repositório ou nos pacotes dele.
 
 ## Como compilar
+
+O [BUILDING.md](BUILDING.md) tem todas as opções, os outros conjuntos de kernels e os testes. O [DEVELOPMENT.md](DEVELOPMENT.md) explica o
+código, para quem quiser continuar o projeto. Os dois estão em inglês.
 
 Precisa do Visual Studio 2026 (MSVC), CMake 3.24 ou mais novo, o Vulkan SDK (pelo `glslangValidator` e pelo `dxc`) e Python 3 com
 NumPy.

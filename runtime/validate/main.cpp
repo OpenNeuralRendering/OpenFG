@@ -4,7 +4,7 @@
 // frames. tools/fg_rt.py prepares the matrices and compares.
 //   ofg_rt_validate <scene dir> <M dir> <out dir> <dlssg.dll> <shader dir> <cache dir> <frames> <mult> [save frames,...] [--loop N]
 //   ofg_rt_validate --init W H <dlssg.dll> <shader dir> <cache dir>      (create only: builds missing DL1Net / DL2Net kernels)
-// OFG_VAL_PRESET=A: preset A. OFG_VAL_KEEP: OfgFrameInputs.keep (and OfgCreateInfo.inputs_keep). OFG_VAL_NGX: the states
+// OFG_VAL_PRESET=A: preset A. OFG_VAL_KEEP: OfgFrameInputs.keep (and OfgCreateInfo.inputs_keep). OFG_VAL_LATE=bits: .late (and .inputs_late). OFG_VAL_NGX: the states
 // of the DLSS-FG hosts (backbuffer readable, inputs COPY_DEST). OFG_VAL_TEX=typeless|srgb|nouav: the textures typeless, sRGB
 // (colours, no UAV), or the outputs without the UAV flag.
 #define NOMINMAX
@@ -18,6 +18,7 @@
 #include "seq.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -350,8 +351,25 @@ static int run(int argc, char** argv) {
             }
             return f;
         };
-        // OFG_VAL_UIFMT=bgra8: the UI texture as B8G8R8A8_TYPELESS (UE4 games through Streamline), raw files in BGRA order
-        const DXGI_FORMAT uf = getenv("OFG_VAL_UIFMT") && !strcmp(getenv("OFG_VAL_UIFMT"), "bgra8") ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM;
+        // OFG_VAL_UIFMT=bgra8: the UI texture as B8G8R8A8_TYPELESS (UE4 games through Streamline), raw files in BGRA order;
+        // rgba16f, rgb10a2: made from the 8-bit files
+        const std::string ufs = getenv("OFG_VAL_UIFMT") ? getenv("OFG_VAL_UIFMT") : "";
+        const DXGI_FORMAT uf = ufs == "bgra8" ? DXGI_FORMAT_B8G8R8A8_TYPELESS : ufs == "rgba16f" ? DXGI_FORMAT_R16G16B16A16_FLOAT : ufs == "rgb10a2" ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+        auto half = [](float x) {   // 0 .. 1
+            int e;
+            const float m = frexpf(x, &e);
+            return uint16_t(x < 6.103515625e-5f ? lrintf(x * 16777216.f) : ((e + 14) << 10) + lrintf((m * 2.f - 1.f) * 1024.f));
+        };
+        auto ui_as = [&](const std::vector<char>& v) {
+            if (uf != DXGI_FORMAT_R16G16B16A16_FLOAT && uf != DXGI_FORMAT_R10G10B10A2_UNORM) return v;
+            const auto* c = reinterpret_cast<const uint8_t*>(v.data());
+            std::vector<char> o(v.size() * (uf == DXGI_FORMAT_R16G16B16A16_FLOAT ? 2 : 1));
+            for (size_t i = 0; i < v.size(); i += 4)
+                if (uf == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    for (size_t k = 0; k < 4; ++k) reinterpret_cast<uint16_t*>(o.data())[i + k] = half(c[i + k] / 255.f);
+                else reinterpret_cast<uint32_t*>(o.data())[i / 4] = c[i] * 4u | c[i + 1] * 4u << 10 | c[i + 2] * 4u << 20 | uint32_t(c[i + 3] * 3 + 127) / 255 << 30;
+            return o;
+        };
         ID3D12Resource *bb = h.tex(W, H, as(cf), RT), *hl = h.tex(W, H, as(cf), IS),
                        *ui = h.tex(W, H, as(uf), IS), *dp = h.tex(RW, RH, as(DXGI_FORMAT_R32_FLOAT), IS),
                        *mv = h.tex(RW, RH, as(DXGI_FORMAT_R16G16_FLOAT), IS);
@@ -374,6 +392,7 @@ static int run(int argc, char** argv) {
         if (!getenv("OFG_VAL_NOPRE")) {   // the inputs as frame() gives them (OfgCreateInfo.inputs); OFG_VAL_NOPRE: none, as older hosts
             ci.inputs[0] = {uint32_t(as(DXGI_FORMAT_R32_FLOAT)), RW, RH}, ci.inputs[1] = {uint32_t(as(DXGI_FORMAT_R16G16_FLOAT)), RW, RH};
             ci.inputs_keep = getenv("OFG_VAL_KEEP") ? 1 : 0;
+            ci.inputs_late = getenv("OFG_VAL_LATE") ? atoi(getenv("OFG_VAL_LATE")) : 0;
             if (!getenv("OFG_VAL_NOHL")) ci.inputs[2] = {uint32_t(as(cf)), W, H};
             if (!getenv("OFG_VAL_NOHL") && !getenv("OFG_VAL_NOUI")) ci.inputs[3] = {uint32_t(as(uf)), W, H};
         }
@@ -389,7 +408,7 @@ static int run(int argc, char** argv) {
                 h.upload(hl, ld(scene + "/hudless/" + n, cb, W, H), cb, IS);
                 if (hl2) h.upload(hl2, seq_half(ld(scene + "/hudless/" + n, cb, W, H), W, H, cb), cb, IS);
                 if (hl3 && cb == 4) h.upload(hl3, seq_other(ld(scene + "/hudless/" + n, 4, W, H), ten), 4, IS);
-                h.upload(ui, ld(scene + "/ui/" + n, 4, W, H), 4, IS);
+                h.upload(ui, ui_as(ld(scene + "/ui/" + n, 4, W, H)), uf == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4, IS);
                 h.upload(dp, ld(scene + "/depth/" + n, 4, RW, RH), 4, IS);
                 h.upload(mv, ld(scene + "/motion_vectors/" + n, 4, RW, RH), 4, IS);
             }
@@ -398,6 +417,7 @@ static int run(int argc, char** argv) {
             OfgFrameInputs in{sizeof in};
             in.depth = {dp, uint32_t(IS)}, in.motion_vectors = {mv, uint32_t(IS)}, in.hudless = {hl, uint32_t(IS)}, in.ui = {ui, uint32_t(IS)};
             in.keep = getenv("OFG_VAL_KEEP") ? 1 : 0;
+            in.late = getenv("OFG_VAL_LATE") ? atoi(getenv("OFG_VAL_LATE")) : 0;
             if (getenv("OFG_VAL_NOUI")) in.ui = {};   // HUD-less only (path C)
             if (getenv("OFG_VAL_NOHL")) in.hudless = {}, in.ui = {};   // no HUD-less either (FG Input Upscaler / FSR FG)
             if (const Seq q = seq_at(f); hl2) {
@@ -498,16 +518,25 @@ static int run(int argc, char** argv) {
             h.set_pipe(getenv("OFG_VAL_PIPE") != nullptr);
             if (h.pipe) h.time_lists();
             OfgInfo inf{sizeof inf};
-            double sr = 0, sg = 0;
+            double sr = 0, sg = 0, sc = 0;
             int n = 0;
             for (int i = 0; i < loop; ++i) {
                 frame(frames, false);
                 OfgGetInfo(ctx, &inf);
-                if (i >= loop / 2) sr += inf.gpu_ms_real, sg += inf.gpu_ms_generated, ++n;
+                if (i >= loop / 2) sr += inf.gpu_ms_real, sg += inf.gpu_ms_generated, sc += g_rec_ms, ++n;
             }
             h.set_pipe(false);
             if (h.qh) printf("list ms (mean of the last %u): %.4f\n", h.lists - h.lists / 2, h.lists_ms());
+            printf("record ms: %.4f\n", sc / n);
             printf("gpu ms (mean of the last %d): real %.3f, per generated %.3f (%s)\n", n, sr / n, sg / n, inf.gpu_name);
+        }
+        IDXGIFactory4* fa = nullptr;
+        IDXGIAdapter3* ad = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fa))) && SUCCEEDED(fa->EnumAdapterByLuid(h.dev->GetAdapterLuid(), IID_PPV_ARGS(&ad)))) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO vi{};
+            ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vi);
+            printf("vram MB: %.1f\n", double(vi.CurrentUsage) / 1e6);
+            ad->Release(), fa->Release();
         }
         OfgDestroy(ctx);
         h.wait(h.fv);

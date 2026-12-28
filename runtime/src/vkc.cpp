@@ -20,6 +20,10 @@ struct VkCompiler::Impl {
     VkPipelineLayout layout = VK_NULL_HANDLE, vlayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout vset = VK_NULL_HANDLE;
     PFN_vkGetPipelineExecutableInternalRepresentationsKHR ir = nullptr;
+    PFN_vkCreatePipelineBinariesKHR bin_create = nullptr;   // init with binaries
+    PFN_vkDestroyPipelineBinaryKHR bin_destroy = nullptr;
+    PFN_vkGetPipelineBinaryDataKHR bin_data = nullptr;
+    PFN_vkGetPipelineKeyKHR bin_key = nullptr;
 };
 
 static void check(VkResult r, const char* what) {
@@ -38,7 +42,7 @@ VkCompiler::~VkCompiler() {
     if (p_->inst) vkDestroyInstance(p_->inst, nullptr);
 }
 
-bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
+bool VkCompiler::init(const uint8_t luid[8], std::string& err, bool binaries) {
     try {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "openfg";
@@ -83,6 +87,13 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
             want.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
             pe.pNext = &cm;
         }
+        VkPhysicalDeviceMaintenance5Features m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES};
+        VkPhysicalDevicePipelineBinaryFeaturesKHR pb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR, &m5};
+        if (binaries) {
+            if (!has(VK_KHR_MAINTENANCE_5_EXTENSION_NAME) || !has(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) throw std::runtime_error("no VK_KHR_pipeline_binary");
+            want.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME), want.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+            m5.pNext = pe.pNext, pe.pNext = &pb;
+        }
         vkGetPhysicalDeviceFeatures2(p_->phys, &f2);
         coopmat = cm.cooperativeMatrix;
         if (!coopmat) throw std::runtime_error("no cooperative matrices (the DL1Net needs them)");
@@ -117,7 +128,7 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         VkDescriptorSetLayoutBindingFlagsCreateInfo dfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
         dfi.bindingCount = 2;
         dfi.pBindingFlags = dflags;
-        VkDescriptorSetLayoutCreateInfo ddi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dfi};
+        VkDescriptorSetLayoutCreateInfo ddi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, binaries ? nullptr : &dfi};   // as VkHostGpu's
         ddi.bindingCount = 2;
         ddi.pBindings = db;
         check(vkCreateDescriptorSetLayout(p_->dev, &ddi, nullptr, &p_->vset), "vkCreateDescriptorSetLayout");
@@ -127,6 +138,13 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
         p_->ir = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
             vkGetDeviceProcAddr(p_->dev, "vkGetPipelineExecutableInternalRepresentationsKHR"));
         if (!p_->ir) throw std::runtime_error("no vkGetPipelineExecutableInternalRepresentationsKHR");
+        if (binaries) {
+            p_->bin_create = reinterpret_cast<PFN_vkCreatePipelineBinariesKHR>(vkGetDeviceProcAddr(p_->dev, "vkCreatePipelineBinariesKHR"));
+            p_->bin_destroy = reinterpret_cast<PFN_vkDestroyPipelineBinaryKHR>(vkGetDeviceProcAddr(p_->dev, "vkDestroyPipelineBinaryKHR"));
+            p_->bin_data = reinterpret_cast<PFN_vkGetPipelineBinaryDataKHR>(vkGetDeviceProcAddr(p_->dev, "vkGetPipelineBinaryDataKHR"));
+            p_->bin_key = reinterpret_cast<PFN_vkGetPipelineKeyKHR>(vkGetDeviceProcAddr(p_->dev, "vkGetPipelineKeyKHR"));
+            if (!p_->bin_create || !p_->bin_destroy || !p_->bin_data || !p_->bin_key) throw std::runtime_error("no VK_KHR_pipeline_binary functions");
+        }
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -134,7 +152,7 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
     }
 }
 
-std::vector<uint8_t> VkCompiler::pipeline_elf(const std::filesystem::path& path, uint32_t subgroup) {
+void* VkCompiler::pipeline(const std::filesystem::path& path, uint32_t subgroup, uint32_t flags, const void* next) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + text(path));
     std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
@@ -155,11 +173,57 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::filesystem::path& path,
         cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
     cpi.layout = path.stem().string().ends_with("_v") ? p_->vlayout : p_->layout;
-    cpi.flags = VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR | (getenv("OFG_STATS") ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0);
+    cpi.flags = flags, cpi.pNext = next;
     VkPipeline pipe = VK_NULL_HANDLE;
-    VkResult r = vkCreateComputePipelines(p_->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
+    const VkResult r = vkCreateComputePipelines(p_->dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
+    vkDestroyShaderModule(p_->dev, mod, nullptr);
+    check(r, ("vkCreateComputePipelines " + text(path)).c_str());
+    return pipe;
+}
+
+std::vector<uint8_t> VkCompiler::pipeline_key() {
+    VkPipelineBinaryKeyKHR k{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+    check(p_->bin_key(p_->dev, nullptr, &k), "vkGetPipelineKeyKHR");
+    return {k.key, k.key + std::min<uint32_t>(k.keySize, sizeof k.key)};
+}
+
+std::vector<PipeBin> VkCompiler::pipeline_binaries(const std::filesystem::path& path, uint32_t subgroup) {
+    VkPipelineCreateFlags2CreateInfoKHR fl{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+    fl.flags = VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+    const auto pipe = static_cast<VkPipeline>(pipeline(path, subgroup, 0, &fl));
+    VkPipelineBinaryCreateInfoKHR bi{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
+    bi.pipeline = pipe;
+    VkPipelineBinaryHandlesInfoKHR h{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+    std::vector<VkPipelineBinaryKHR> bins;
+    VkResult r = p_->bin_create(p_->dev, &bi, nullptr, &h);
+    if (r == VK_SUCCESS && h.pipelineBinaryCount) {
+        bins.resize(h.pipelineBinaryCount);
+        h.pPipelineBinaries = bins.data();
+        r = p_->bin_create(p_->dev, &bi, nullptr, &h);
+    }
+    std::vector<PipeBin> out;
+    for (auto b : bins) {
+        VkPipelineBinaryDataInfoKHR di{VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR};
+        di.pipelineBinary = b;
+        VkPipelineBinaryKeyKHR k{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+        size_t n = 0;
+        if (r == VK_SUCCESS) r = p_->bin_data(p_->dev, &di, &k, &n, nullptr);
+        std::vector<uint8_t> d(n);
+        if (r == VK_SUCCESS) r = p_->bin_data(p_->dev, &di, &k, &n, d.data());
+        out.push_back({{k.key, k.key + std::min<uint32_t>(k.keySize, sizeof k.key)}, std::move(d)});
+        if (b) p_->bin_destroy(p_->dev, b, nullptr);
+    }
+    vkDestroyPipeline(p_->dev, pipe, nullptr);
+    check(r, "vkCreatePipelineBinariesKHR");
+    if (out.empty()) throw std::runtime_error("the driver gave no pipeline binary");
+    return out;
+}
+
+std::vector<uint8_t> VkCompiler::pipeline_elf(const std::filesystem::path& path, uint32_t subgroup) {
+    const auto pipe = static_cast<VkPipeline>(pipeline(path, subgroup, VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR |
+                                                                           (getenv("OFG_STATS") ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0)));
     std::vector<uint8_t> elf;
-    if (r == VK_SUCCESS) {
+    {
         VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
         ei.pipeline = pipe;
         uint32_t n = 0;
@@ -195,10 +259,8 @@ std::vector<uint8_t> VkCompiler::pipeline_elf(const std::filesystem::path& path,
                 if (!strncmp(rs[i].name, "ELF", 3) && at != data[i].end()) elf.assign(at, data[i].end());
             }
         }
-        vkDestroyPipeline(p_->dev, pipe, nullptr);
     }
-    vkDestroyShaderModule(p_->dev, mod, nullptr);
-    check(r, ("vkCreateComputePipelines " + text(path)).c_str());
+    vkDestroyPipeline(p_->dev, pipe, nullptr);
     return elf;
 }
 

@@ -280,7 +280,13 @@ void main() {
             // as added (glows, soft edges)
             float an = (p.uirc & 4) != 0 ? clamp(B.w, 0.0, 1.0) : clamp(pfma(12.5, dm, -0.375), 0.0, 1.0);
             // one rounding, as the driver contracted bbn + (1 - an) (o - hln)
-            [[unroll]] for (int c = 0; c < 3; ++c) o[c] = sat(pfma(o[c] - hln[c], 1.0 - an, bbn[c]));
+            // HDR: past the knee a small step is hundreds of nits, so there the sum is not brighter than the one in linear light
+            const bool knee = p.oxfer > 1 && (p.refine & 2) != 0;
+            [[unroll]] for (int c = 0; c < 3; ++c) {
+                float s = sat(pfma(o[c] - hln[c], 1.0 - an, bbn[c]));
+                if (knee && s > KN) s = min(s, max(KN, knee_enc(knee_dec(bbn[c]) + (1.0 - an) * (knee_dec(o[c]) - knee_dec(hln[c])))));
+                o[c] = s;
+            }
         }
     }
     if (p.o8 != 0ul) {

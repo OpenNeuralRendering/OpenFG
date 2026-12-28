@@ -42,7 +42,7 @@ extern "C" {
 #endif
 
 #define OFG_ABI_VERSION 2u
-#define OFG_RUNTIME_VERSION "0.1.4"
+#define OFG_RUNTIME_VERSION "0.1.5"
 #define OFG_SLOTS 4u
 #define OFG_MAX_GENERATED 5u   /* up to 6X */
 
@@ -76,6 +76,14 @@ typedef struct OfgVkDevice {
        the loader's exports, which do not take the physical device a layer sees. Null: the loader's. */
     void* get_instance_proc_addr;   /* PFN_vkGetInstanceProcAddr */
     void* instance;                 /* VkInstance */
+    /* optional (in `size`, added 2026-12): 1 = the runtime may open a Vulkan instance and device of its own inside
+       OfgCreateVk, on the calling thread, to compile its kernels apart from the driver's profile for the game (the host's
+       Vulkan hooks let that thread's creates and destroys through); gone when it returns */
+    uint32_t own_instance;
+    uint32_t reserved;           /* 0: the tail padding of the struct before the next field, inside its `size` then */
+    uint32_t image_usage;           /* optional (added 2026-12): 1 = OfgVkImage.usage is filled in every image given. The
+                                       ones with SAMPLED (inputs, backbuffer) or STORAGE usage (outputs) are then read and
+                                       written in place through views instead of copied */
 } OfgVkDevice;
 
 /* Vulkan host: OfgTexture.resource (2D, mip 0 of layer 0) */
@@ -83,6 +91,7 @@ typedef struct OfgVkImage {
     uint64_t image;              /* VkImage */
     uint32_t format;             /* VkFormat (depth / stencil formats: the depth plane is read) */
     uint32_t width, height;      /* the image's size */
+    uint32_t usage;              /* VkImageUsageFlags it was made with; read only with OfgVkDevice.image_usage */
 } OfgVkImage;
 
 typedef void (*OfgLogFn)(int level /* 0 info, 1 warn, 2 error */, const char* message);
@@ -134,7 +143,10 @@ typedef struct OfgCreateInfo {
     struct { uint32_t format, width, height; } inputs[4];
     uint32_t render_width, render_height;
     uint32_t inputs_keep;        /* 1: OfgFrameInputs.keep will be 1 (no copies of those inputs made here that it saves) */
+    uint32_t inputs_late;        /* the bits OfgFrameInputs.late will have (the same) */
 } OfgCreateInfo;
+
+enum { OFG_LATE_DEPTH = 1, OFG_LATE_MV = 2, OFG_LATE_HUDLESS = 4, OFG_LATE_UI = 8 };
 
 typedef struct OfgFrameInputs {
     uint32_t size;               /* sizeof(OfgFrameInputs) */
@@ -152,6 +164,11 @@ typedef struct OfgFrameInputs {
                                     comes next on the same recording of command_list and nothing before it writes these
                                     textures or changes their states: they are read there, in place where their format
                                     and flags allow it, and nothing is recorded here. 0 = copied here */
+    uint32_t reserved;           /* 0: the tail padding of the struct before the next field, inside its `size` then */
+    uint32_t late;               /* optional (in `size`, added 2026-12), without keep: OFG_LATE_* bits, the textures nobody
+                                    writes, moves to another state or frees until the GPU is done with the generate of this
+                                    slot, on whatever list that is recorded (a host's own copies, one set per slot): read
+                                    there in place where their format and flags allow it, instead of copied here */
 } OfgFrameInputs;
 
 typedef struct OfgGenerateDesc {

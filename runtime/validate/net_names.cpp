@@ -33,6 +33,7 @@ public:
     void stamp(const char*) override {}
     void copy_textures_to_buffers(const std::vector<TexCopy>&) override {}
     void copy_buffer_to_texture(const Buffer&, uint32_t, const Img&, uint32_t, uint32_t) override {}
+    void copy_texture(const Img&, const Img&, uint32_t, uint32_t) override {}
 };
 
 uint32_t c32(uint32_t x) { return (x + 31) / 32 * 32; }

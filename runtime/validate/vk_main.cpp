@@ -7,6 +7,9 @@
 //   OFG_VAL_VK_LAYOUT=general      inputs in GENERAL instead of SHADER_READ_ONLY (depth: DEPTH_STENCIL_READ_ONLY)
 //   OFG_VAL_FMT=bgr10a2            backbuffer, HUD-less and outputs in VK_FORMAT_A2R10G10B10 (HDR10 swapchains): the
 //                                  kit's words with R and B swapped in and back out, so the files match OFG_VAL_FMT=rgb10a2
+//   OFG_VAL_VK_APP / _ENGINE       the game's names in VkApplicationInfo: the driver's profile for it ("Red Dead Redemption 2", "sga")
+//   OFG_VAL_VK_NOAPART=1           OfgVkDevice.own_instance 0: the kernels compiled on the game's device
+//   OFG_VAL_VK_NOUSAGE=1           OfgVkImage.usage not given: the textures are copied
 //   OFG_VAL_VK_SPLIT=1             the game's features in the extension structures instead of VkPhysicalDeviceVulkan1xFeatures
 #include <vulkan/vulkan.h>
 
@@ -53,10 +56,14 @@ struct Host {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memp{};
+    VkQueryPool qp = VK_NULL_HANDLE;   // the whole command buffer of a frame()
+    float ts_ns = 1.f;
 
     void init() {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "ofg_rt_validate_vk";
+        if (const char* a = getenv("OFG_VAL_VK_APP")) app.pApplicationName = a;
+        if (const char* e = getenv("OFG_VAL_VK_ENGINE")) app.pEngineName = e;
         app.apiVersion = VK_API_VERSION_1_3;
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
@@ -68,7 +75,7 @@ struct Host {
         for (auto d : devs) {
             VkPhysicalDeviceProperties p;
             vkGetPhysicalDeviceProperties(d, &p);
-            if (p.vendorID == 0x1002 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { phys = d; break; }
+            if (p.vendorID == 0x1002 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { phys = d, ts_ns = p.limits.timestampPeriod; break; }
         }
         if (!phys) throw std::runtime_error("no AMD Vulkan device");
         vkGetPhysicalDeviceMemoryProperties(phys, &memp);
@@ -118,6 +125,14 @@ struct Host {
         check(vkAllocateCommandBuffers(dev, &cai, &cb), "vkAllocateCommandBuffers");
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         check(vkCreateFence(dev, &fci, nullptr, &fence), "vkCreateFence");
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP, qi.queryCount = 2;
+        check(vkCreateQueryPool(dev, &qi, nullptr, &qp), "vkCreateQueryPool");
+    }
+    double list_ms() {
+        uint64_t t[2] = {};
+        vkGetQueryPoolResults(dev, qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        return double(t[1] - t[0]) * ts_ns * 1e-6;
     }
     void begin() {
         vkResetCommandBuffer(cb, 0);
@@ -153,7 +168,7 @@ struct Host {
         mai.allocationSize = req.size, mai.memoryTypeIndex = mtype(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkAllocateMemory(dev, &mai, nullptr, &im.mem), "vkAllocateMemory");
         check(vkBindImageMemory(dev, im.img, im.mem, 0), "vkBindImageMemory");
-        im.desc = {uint64_t(im.img), uint32_t(f), w, h};
+        im.desc = {uint64_t(im.img), uint32_t(f), w, h, ci.usage};
         return im;
     }
     void transition(Image& im, VkImageLayout to) {
@@ -202,7 +217,7 @@ struct Host {
     }
     // tight rows -> image, left in `layout` (bpp: bytes a texel of the copy; a shorter file would be read past its end)
     void upload(Image& im, const std::vector<char>& data, uint32_t bpp, VkImageLayout layout) {
-        if (data.size() < size_t(im.w) * im.h * bpp) throw std::runtime_error("raw file smaller than its image (OFG_VAL_SRC is not supported here)");
+        if (data.size() < size_t(im.w) * im.h * bpp) throw std::runtime_error("raw file smaller than its image");
         Staging s = staging(data.size());
         memcpy(s.p, data.data(), data.size());
         begin();
@@ -262,6 +277,20 @@ static int run(int argc, char** argv) {
         if (const char* sz = getenv("OFG_VAL_SIZE")) sscanf(sz, "%ux%u", &W, &H);
         RW = W, RH = H;
         if (const char* sz = getenv("OFG_VAL_RSIZE")) sscanf(sz, "%ux%u", &RW, &RH);
+        // OFG_VAL_SRC=WxH: the raw files are this size, resampled (nearest) to the textures; MVs keep their units (mv_scale
+        // follows): other sizes from one scene (test kits)
+        uint32_t SW = 0, SH = 0;
+        if (const char* sz = getenv("OFG_VAL_SRC")) sscanf(sz, "%ux%u", &SW, &SH);
+        auto ld = [&](const std::string& p, uint32_t bpp, uint32_t w, uint32_t hh) {
+            std::vector<char> v = rd(p);
+            if (!SW || (SW == w && SH == hh)) return v;
+            if (v.size() < size_t(SW) * SH * bpp) throw std::runtime_error("OFG_VAL_SRC: " + p + " too small");
+            std::vector<char> o(size_t(w) * hh * bpp);
+            for (uint32_t y = 0; y < hh; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                    memcpy(&o[(size_t(y) * w + x) * bpp], &v[(size_t(uint64_t(y) * SH / hh) * SW + uint64_t(x) * SW / w) * bpp], bpp);
+            return o;
+        };
         const int N = mult - 1;
         VkFormat cf = VK_FORMAT_R8G8B8A8_UNORM;
         uint32_t cb = 4;
@@ -298,6 +327,7 @@ static int run(int argc, char** argv) {
             outs.push_back(h.image(W, H, cf));
             h.begin(), h.transition(outs.back(), VK_IMAGE_LAYOUT_GENERAL), h.submit();
         }
+        const uint32_t keep = getenv("OFG_VAL_KEEP") ? 1 : 0;
         OfgCreateInfo ci{sizeof ci, nullptr, W, H, uint32_t(cf), dll.c_str(), sd.c_str(), cd.c_str(), logfn,
                          getenv("OFG_VAL_PRESET") && *getenv("OFG_VAL_PRESET") == 'A' ? uint32_t(OFG_PRESET_A) : uint32_t(OFG_PRESET_C)};
         if (!getenv("OFG_VAL_NOPRE")) {   // the inputs as frame() gives them (OfgCreateInfo.inputs), as validate/main.cpp
@@ -306,22 +336,27 @@ static int run(int argc, char** argv) {
             if (!getenv("OFG_VAL_NOHL") && !getenv("OFG_VAL_NOUI")) ci.inputs[3] = {VK_FORMAT_R8G8B8A8_UNORM, W, H};
         }
         OfgVkDevice vd{sizeof vd, h.phys, h.dev, nullptr};
+        vd.own_instance = getenv("OFG_VAL_VK_NOAPART") ? 0 : 1;
+        vd.image_usage = getenv("OFG_VAL_VK_NOUSAGE") ? 0 : 1;
+        ci.inputs_keep = keep;
+        ci.inputs_late = getenv("OFG_VAL_LATE") ? atoi(getenv("OFG_VAL_LATE")) : 0;
         OfgContext* ctx = nullptr;
         auto t0 = std::chrono::steady_clock::now();
         if (OfgCreateVk(&ci, &vd, &ctx) != OFG_OK) throw std::runtime_error(std::string("OfgCreateVk: ") + OfgGetLastError(nullptr));
         printf("create %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         auto T = [](const Image& im) { return OfgTexture{const_cast<OfgVkImage*>(&im.desc), uint32_t(im.layout)}; };
+        double cpu_ms = 0;
         auto frame = [&](int f, bool load) {
             char n[32];
             snprintf(n, sizeof n, "%04d.raw", f);
             if (load) {
-                h.upload(bb, rb(rd(scene + "/backbuffer/" + n)), cb, RT);
-                h.upload(hl, rb(rd(scene + "/hudless/" + n)), cb, RT);
+                h.upload(bb, rb(ld(scene + "/backbuffer/" + n, cb, W, H)), cb, RT);
+                h.upload(hl, rb(ld(scene + "/hudless/" + n, cb, W, H)), cb, RT);
                 if (seq) h.upload(hl2, seq_half(rb(rd(scene + "/hudless/" + n)), W, H, cb), cb, RT);
                 if (seq && cb == 4) h.upload(hl3, seq_other(rd(scene + "/hudless/" + n), ten), 4, RT);
-                h.upload(ui, rd(scene + "/ui/" + n), 4, RT);
-                h.upload(dp, rd(scene + "/depth/" + n), 4, DT);
-                h.upload(mv, rd(scene + "/motion_vectors/" + n), 4, RT);
+                h.upload(ui, ld(scene + "/ui/" + n, 4, W, H), 4, RT);
+                h.upload(dp, ld(scene + "/depth/" + n, 4, RW, RH), 4, DT);
+                h.upload(mv, ld(scene + "/motion_vectors/" + n, 4, RW, RH), 4, RT);
             }
             snprintf(n, sizeof n, "/M%04d.bin", f);
             std::vector<char> m = rd(mdir + n);
@@ -338,6 +373,8 @@ static int run(int argc, char** argv) {
             if (m.size() >= 128) memcpy(in.prev_clip_to_clip, m.data() + 64, 64);
             in.depth_inverted = 1;
             in.reset = f == 0;
+            in.keep = keep;
+            in.late = ci.inputs_late;
             OfgGenerateDesc g{sizeof g};
             g.backbuffer = T(bb);
             for (int k = 0; k < N; ++k) g.outputs[k] = T(outs[k]);
@@ -349,6 +386,9 @@ static int run(int argc, char** argv) {
                 if (load && sscanf(p, "%d,%f,%u", &at, &cbl, &ur) == 3 && at == f) OfgSetOptions(ctx, cbl, ur);
             }
             h.begin();
+            vkCmdResetQueryPool(h.cb, h.qp, 0, 2);
+            vkCmdWriteTimestamp(h.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, h.qp, 0);
+            const auto t1 = std::chrono::steady_clock::now();
             if (OfgRecordFrameInputs(ctx, h.cb, uint32_t(f) % OFG_SLOTS, &in) != OFG_OK) throw std::runtime_error(std::string("inputs: ") + OfgGetLastError(ctx));
             uint32_t interp = 0;
             if (getenv("OFG_VAL_INDEXED")) {
@@ -366,6 +406,8 @@ static int run(int argc, char** argv) {
             }
             if (OfgRecordGenerate(ctx, h.cb, uint32_t(f) % OFG_SLOTS, &g, &interp) != OFG_OK)
                 throw std::runtime_error(std::string("generate: ") + OfgGetLastError(ctx));
+            cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+            vkCmdWriteTimestamp(h.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, h.qp, 1);
             h.submit();
             return interp;
         };
@@ -382,20 +424,31 @@ static int run(int argc, char** argv) {
         }
         if (loop) {
             OfgInfo inf{sizeof inf};
-            double sr = 0, sg = 0;
+            double sr = 0, sg = 0, sl = 0, sc = 0;
             int n = 0;
             for (int i = 0; i < loop; ++i) {
                 frame(frames, false);
                 OfgGetInfo(ctx, &inf);
-                if (i >= loop / 2) sr += inf.gpu_ms_real, sg += inf.gpu_ms_generated, ++n;
+                if (i >= loop / 2) sr += inf.gpu_ms_real, sg += inf.gpu_ms_generated, sl += h.list_ms(), sc += cpu_ms, ++n;
             }
+            printf("list ms (mean of the last %d): %.4f\nrecord ms: %.4f\n", n, sl / n, sc / n);
             printf("gpu ms (mean of the last %d): real %.3f, per generated %.3f (%s, Vulkan host)\n", n, sr / n, sg / n, inf.gpu_name);
+        }
+        {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT mb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+            vkGetPhysicalDeviceMemoryProperties2(h.phys, &mp);
+            VkDeviceSize used = 0;
+            for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; ++i)
+                if (mp.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) used += mb.heapUsage[i];
+            printf("vram MB: %.1f\n", double(used) / 1e6);
         }
         OfgDestroyNow(ctx);
         vkDeviceWaitIdle(h.dev);
         for (Image* im : {&bb, &hl, &ui, &dp, &mv, &hl2, &hl3}) vkDestroyImage(h.dev, im->img, nullptr), vkFreeMemory(h.dev, im->mem, nullptr);
         for (auto& im : outs) vkDestroyImage(h.dev, im.img, nullptr), vkFreeMemory(h.dev, im.mem, nullptr);
         vkDestroyFence(h.dev, h.fence, nullptr);
+        vkDestroyQueryPool(h.dev, h.qp, nullptr);
         vkDestroyCommandPool(h.dev, h.pool, nullptr);
         vkDestroyDevice(h.dev, nullptr);
         vkDestroyInstance(h.inst, nullptr);

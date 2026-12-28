@@ -8,10 +8,13 @@
 // GPU generation (which DL1Net kernels) comes from the driver's ELF of fill4 on the game's device itself, through
 // VK_KHR_pipeline_executable_properties added with the rest (no device of our own: it would go through the host's
 // Vulkan hooks); without it the generation is unknown and the runtime refuses, as on D3D12.
+// A host that lets one through (OfgVkDevice.own_instance) gets the kernels compiled there and brought to the game's device
+// as pipeline binaries (compile_apart).
 //
 // Under Proton the D3D12 device is vkd3d-proton's (VkHostGpu::init_vkd3d): the same chain on its own VkDevice, recorded
 // into the game's D3D12 lists through vkd3d-proton's interop between two full barriers, the game's textures read as
 // vkd3d-proton's images. The approach of TheAutomatic's OpenRR-ASI Linux port (OpenRR d23944a).
+#include "fnv.hpp"
 #include "gpu.hpp"
 #include "vkinst.hpp"
 
@@ -26,13 +29,18 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
+#include <tuple>
 
 #ifdef _WIN32
 // vkd3d-proton's interop interfaces (include/vkd3d_device_vkd3d_ext.idl, LGPL-2.1-or-later, the vkd3d-proton authors),
@@ -123,7 +131,9 @@ struct Setup {
     VkPhysicalDeviceSubgroupSizeControlFeatures ssc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
-    bool exec = false;
+    VkPhysicalDeviceMaintenance5Features m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES};
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    bool exec = false, bin = false, views = false;
     std::vector<std::pair<VkBool32*, VkBool32>> restore;   // the game's own structures switched on in place
     std::string added;
 
@@ -149,6 +159,14 @@ struct Setup {
 
 std::mutex g_exec_m;
 std::set<void*> g_exec;   // devices made with VK_KHR_pipeline_executable_properties on (vk_finish_device)
+std::set<void*> g_bin;    // devices made with VK_KHR_pipeline_binary on
+std::set<void*> g_views;  // devices made with the features of the *_v kernels on
+
+// what the *_v kernels need beside the others' features
+bool views_on(const VkPhysicalDeviceFeatures& f) {
+    return f.shaderStorageImageWriteWithoutFormat && f.shaderSampledImageArrayDynamicIndexing && f.shaderStorageImageArrayDynamicIndexing;
+}
+
 
 bool has_ext(const std::vector<VkExtensionProperties>& e, const char* n) {
     return std::any_of(e.begin(), e.end(), [&](const VkExtensionProperties& x) { return !strcmp(x.extensionName, n); });
@@ -189,7 +207,15 @@ int vk_prepare_device(const VkInst& vi, void* physp, const void* inp, void* outp
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
                                                     has_ext(exts, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) ? &pe : nullptr};
-    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &cm};
+    // AMD's own driver only: Mesa's compiler has no profile by the game's name
+    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+    vi.GetPhysicalDeviceProperties2(phys, &p2);
+    VkPhysicalDeviceMaintenance5Features m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES, &cm};
+    VkPhysicalDevicePipelineBinaryFeaturesKHR pb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR, &m5};
+    const bool has_bin = drv.driverID != VK_DRIVER_ID_MESA_RADV && has_ext(exts, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+                         has_ext(exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, has_bin ? static_cast<void*>(&pb) : &cm};
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
     VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
@@ -219,15 +245,21 @@ int vk_prepare_device(const VkInst& vi, void* physp, const void* inp, void* outp
     add(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     s.exec = pe.pipelineExecutableInfo;
     if (s.exec) add(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    s.bin = pb.pipelineBinaries && m5.maintenance5;
+    if (s.bin) add(VK_KHR_MAINTENANCE_5_EXTENSION_NAME), add(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
     s.out.enabledExtensionCount = uint32_t(s.exts.size());
     s.out.ppEnabledExtensionNames = s.exts.data();
-    if (auto* g2 = chain_find<VkPhysicalDeviceFeatures2>(s.out.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)) {
-        s.on(g2->features.shaderInt64, "shaderInt64"), s.on(g2->features.shaderInt16, "shaderInt16"), s.on(g2->features.shaderFloat64, "shaderFloat64");
-    } else {
+    auto* g2 = chain_find<VkPhysicalDeviceFeatures2>(s.out.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    if (!g2) {
         if (in->pEnabledFeatures) s.core = *in->pEnabledFeatures;
         s.out.pEnabledFeatures = &s.core;
-        s.on(s.core.shaderInt64, "shaderInt64"), s.on(s.core.shaderInt16, "shaderInt16"), s.on(s.core.shaderFloat64, "shaderFloat64");
     }
+    VkPhysicalDeviceFeatures& c = g2 ? g2->features : s.core;
+    s.on(c.shaderInt64, "shaderInt64"), s.on(c.shaderInt16, "shaderInt16"), s.on(c.shaderFloat64, "shaderFloat64");
+    if ((s.views = views_on(f2.features)))
+        s.on(c.shaderStorageImageWriteWithoutFormat, "shaderStorageImageWriteWithoutFormat"),
+            s.on(c.shaderSampledImageArrayDynamicIndexing, "shaderSampledImageArrayDynamicIndexing"),
+            s.on(c.shaderStorageImageArrayDynamicIndexing, "shaderStorageImageArrayDynamicIndexing");
     using V11 = VkPhysicalDeviceVulkan11Features;
     using V12 = VkPhysicalDeviceVulkan12Features;
     using V13 = VkPhysicalDeviceVulkan13Features;
@@ -246,6 +278,11 @@ int vk_prepare_device(const VkInst& vi, void* physp, const void* inp, void* outp
     s.core_on(S13, &V13::computeFullSubgroups, s.ssc, &VkPhysicalDeviceSubgroupSizeControlFeatures::computeFullSubgroups, "computeFullSubgroups");
     s.on(s.ext(s.cm).cooperativeMatrix, "cooperativeMatrix");
     if (s.exec) s.on(s.ext(s.pe).pipelineExecutableInfo, "pipelineExecutableInfo");
+    if (s.bin) {
+        s.core_on(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &VkPhysicalDeviceVulkan14Features::maintenance5, s.m5,
+                  &VkPhysicalDeviceMaintenance5Features::maintenance5, "maintenance5");
+        s.on(s.ext(s.pb).pipelineBinaries, "pipelineBinaries");
+    }
     *out = s.out;
     *token = st.release();
     return 0;
@@ -256,15 +293,19 @@ int vk_finish_device(void* token, void* device, std::string* added) {
     if (!st) return -1;
     for (auto it = st->restore.rbegin(); it != st->restore.rend(); ++it) *it->first = it->second;
     if (added) *added = st->added;
-    if (device && st->exec) {
+    if (device) {   // a handle may come back for another device
         std::lock_guard<std::mutex> l(g_exec_m);
-        g_exec.insert(device);
+        g_exec.erase(device), g_bin.erase(device), g_views.erase(device);
+        if (st->exec) g_exec.insert(device);
+        if (st->bin) g_bin.insert(device);
+        if (st->views) g_views.insert(device);
     }
     return device ? 0 : -1;
 }
 
 struct VkHostGpu::Impl {
     VkInst vi_fns;
+    PFN_vkGetDeviceProcAddr get = nullptr;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE;
 #define OFG_VK_FN(X)                                                                                                                    \
@@ -272,10 +313,125 @@ struct VkHostGpu::Impl {
     X(GetBufferDeviceAddress) X(CreateShaderModule) X(DestroyShaderModule) X(CreateComputePipelines) X(DestroyPipeline)               \
     X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) X(CmdBindPipeline)  \
     X(CmdPushConstants) X(CmdDispatch) X(CmdPipelineBarrier) X(CmdCopyBuffer) X(CmdFillBuffer) X(CmdCopyImageToBuffer)                 \
-    X(CmdCopyBufferToImage) X(CmdResetQueryPool) X(CmdWriteTimestamp)
+    X(CmdCopyBufferToImage) X(CmdCopyImage) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(CreateImageView) X(DestroyImageView)          \
+    X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool)                      \
+    X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CmdBindDescriptorSets)
 #define OFG_VK_DECL(n) PFN_vk##n n = nullptr;
     OFG_VK_FN(OFG_VK_DECL)
     PFN_vkGetPipelineExecutableInternalRepresentationsKHR ir = nullptr;   // the device has the extension on
+    std::string apart_err;
+#ifdef _WIN32
+    PFN_vkCreatePipelineBinariesKHR bin_create = nullptr;   // compile_apart
+    PFN_vkDestroyPipelineBinaryKHR bin_destroy = nullptr;
+    std::unique_ptr<VkCompiler> apart;
+    std::thread::id apart_thread;       // OfgCreateVk's: the host lets only its creates and destroys past the Vulkan hooks
+    std::mutex apart_m;                 // apart, apart_err
+    std::atomic<bool> apart_on = false;
+    uint8_t apart_luid[8] = {};
+    std::vector<uint8_t> apart_key;     // the driver's, of the game's device
+    std::filesystem::path apart_cache;
+
+    struct Elsewhere {};   // a compile thread without our device: load() takes the kernel
+
+    // our device, made on apart_thread only and gone in compile_done()
+    VkCompiler& own() {
+        std::lock_guard l(apart_m);
+        if (!apart) {
+            if (std::this_thread::get_id() != apart_thread) throw Elsewhere{};
+            auto c = std::make_unique<VkCompiler>();
+            std::string e;
+            if (!c->init(apart_luid, e, true)) throw std::runtime_error(e);
+            if (c->pipeline_key() != apart_key) throw std::runtime_error("the driver's pipeline binaries are not for the game's device");
+            apart = std::move(c);
+        }
+        return *apart;
+    }
+
+    void apart_stop(const std::exception& e) {
+        std::lock_guard l(apart_m);
+        if (apart_err.empty()) apart_err = e.what();
+        apart_on = false;
+    }
+
+    std::filesystem::path cache_file(const std::filesystem::path& path, uint32_t subgroup, const std::vector<char>& spv) const {
+        if (apart_cache.empty()) return {};
+        char id[24];
+        snprintf(id, sizeof id, "-%016llx.bin", static_cast<unsigned long long>(fnv(spv.data(), spv.size(), fnv(&subgroup, 4))));
+        return apart_cache / (path.stem().string() + id);
+    }
+
+    // a kernel's binaries: from the cache (the hash of what follows, then the key and the data of each after their sizes), or
+    // compiled on our device and kept there
+    std::vector<PipeBin> binaries(const std::filesystem::path& path, uint32_t subgroup, const std::vector<char>& spv, bool& hit) {
+        const std::filesystem::path file = cache_file(path, subgroup, spv);
+        std::vector<PipeBin> pb;
+        if (!file.empty()) {
+            std::ifstream c(file, std::ios::binary);
+            const std::vector<uint8_t> d((std::istreambuf_iterator<char>(c)), {});
+            uint64_t h = 0;
+            if (d.size() > 8 && (memcpy(&h, d.data(), 8), h == fnv(d.data() + 8, d.size() - 8)))
+                for (size_t at = 8; at < d.size();) {
+                    uint32_t n[2];
+                    memcpy(n, d.data() + at, 8), at += 8;
+                    const uint8_t* p = d.data() + at;
+                    pb.push_back({{p, p + n[0]}, {p + n[0], p + n[0] + n[1]}}), at += size_t(n[0]) + n[1];
+                }
+            if ((hit = !pb.empty())) return pb;
+        }
+        pb = own().pipeline_binaries(path, subgroup);
+        if (file.empty()) return pb;
+        std::vector<uint8_t> d(8);
+        for (auto& b : pb) {
+            const uint32_t n[2] = {uint32_t(b.key.size()), uint32_t(b.data.size())};
+            d.insert(d.end(), reinterpret_cast<const uint8_t*>(n), reinterpret_cast<const uint8_t*>(n) + 8);
+            d.insert(d.end(), b.key.begin(), b.key.end()), d.insert(d.end(), b.data.begin(), b.data.end());
+        }
+        const uint64_t h = fnv(d.data() + 8, d.size() - 8);
+        memcpy(d.data(), &h, 8);
+        std::error_code ec;
+        std::filesystem::create_directories(apart_cache, ec);
+        std::filesystem::path tmp = file;
+        tmp += L".tmp";
+        std::ofstream o(tmp, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(d.data()), std::streamsize(d.size()));
+        o.close();
+        if (o) std::filesystem::rename(tmp, file, ec);
+        else std::filesystem::remove(tmp, ec);
+        return pb;
+    }
+
+    // the pipeline from those binaries; null: refused, and the rest compiled on the game's device
+    VkPipeline bring(const std::filesystem::path& path, uint32_t subgroup, const std::vector<char>& spv, VkComputePipelineCreateInfo cpi, bool& hit) {
+        std::vector<VkPipelineBinaryKHR> bins;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        try {
+            std::vector<PipeBin> pb = binaries(path, subgroup, spv, hit);
+            std::vector<VkPipelineBinaryKeyKHR> keys(pb.size(), {VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR});
+            std::vector<VkPipelineBinaryDataKHR> data(pb.size());
+            for (size_t i = 0; i < pb.size(); ++i) {
+                keys[i].keySize = uint32_t(pb[i].key.size()), memcpy(keys[i].key, pb[i].key.data(), pb[i].key.size());
+                data[i] = {pb[i].data.size(), pb[i].data.data()};
+            }
+            const VkPipelineBinaryKeysAndDataKHR kd{uint32_t(pb.size()), keys.data(), data.data()};
+            VkPipelineBinaryCreateInfoKHR bi{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
+            bi.pKeysAndDataInfo = &kd;
+            bins.resize(pb.size());
+            VkPipelineBinaryHandlesInfoKHR h{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+            h.pipelineBinaryCount = uint32_t(bins.size()), h.pPipelineBinaries = bins.data();
+            check(bin_create(dev, &bi, nullptr, &h), "vkCreatePipelineBinariesKHR (the game's device)");
+            VkPipelineBinaryInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR};
+            pi.binaryCount = uint32_t(bins.size()), pi.pPipelineBinaries = bins.data();
+            cpi.pNext = &pi, cpi.stage.module = VK_NULL_HANDLE;
+            check(CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe), "vkCreateComputePipelines from binaries");
+        } catch (const std::exception& e) {
+            pipe = VK_NULL_HANDLE;
+            apart_stop(e);
+        }
+        for (auto b : bins)
+            if (b) bin_destroy(dev, b, nullptr);
+        return pipe;
+    }
+#endif
     VkPhysicalDeviceMemoryProperties memp{};
     std::vector<uint32_t> families;
     uint32_t push_max = 256;
@@ -293,6 +449,21 @@ struct VkHostGpu::Impl {
     uint64_t binds = 0;
     ID3D12DXVKInteropDevice1* vi = nullptr;      // vkd3d-proton: the game's D3D12 list is recorded into through it
     ID3D12GraphicsCommandList* list = nullptr;   // that list while bound
+    std::mutex made_m;
+    std::map<std::filesystem::path, std::pair<VkPipeline, bool>> made;   // bool: from the cache
+    std::vector<std::jthread> warm;
+    bool feats = false;                          // the device has the *_v kernels' features
+    // set 0 of the *_v kernels (views.glsl): the views given since views_done() go into the next set of the ring at the next of
+    // these kernels (a set already bound in the recording is not written again)
+    static constexpr uint32_t kSets = 192;   // 24 recordings (bury) of 6 frames and more
+    VkDescriptorSetLayout vset = VK_NULL_HANDLE;
+    VkPipelineLayout vlayout = VK_NULL_HANDLE;
+    VkDescriptorPool vpool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> sets;
+    uint32_t seti = 0;
+    bool fresh = false, set_bound = false, sync = false;   // sync: views given, the next dispatch waits for what the host did before
+    VkDescriptorImageInfo vin[kViewIn] = {}, vout[kViewOut] = {};
+    std::vector<VkImageMemoryBarrier> pre, back;   // the views' images to a shader layout at the next dispatch, and to their own
 
     // vkd3d-proton: the list's Vulkan command buffer from here to interop_end (the compute state bound before is gone)
     void interop_begin() {
@@ -302,7 +473,7 @@ struct VkHostGpu::Impl {
             cb = VK_NULL_HANDLE, list = nullptr;
             throw std::runtime_error("vkd3d-proton BeginVkCommandBufferInterop failed");
         }
-        bound = nullptr;
+        bound = nullptr, set_bound = false;
         full_barrier();
 #endif
     }
@@ -407,6 +578,59 @@ struct VkHostGpu::Impl {
         r.imageExtent = {w, h, 1};
         return r;
     }
+    static std::vector<char> spirv(const std::filesystem::path& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("cannot open " + text(path));
+        return {std::istreambuf_iterator<char>(f), {}};
+    }
+    // hit: from the cache of compile_apart
+    VkPipeline pipeline(const std::filesystem::path& path, uint32_t subgroup, VkPipelineCreateFlags flags, bool& hit) {
+        const std::vector<char> code = spirv(path);
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+        rss.requiredSubgroupSize = subgroup;
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.flags = flags;
+        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, subgroup ? &rss : nullptr};
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.pName = "main";
+        if (subgroup) cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        const bool views = path.stem().string().ends_with("_v");
+        if (views && !vlayout) throw std::runtime_error("a *_v kernel before init_views()");
+        cpi.layout = views ? vlayout : layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+#ifdef _WIN32
+        if (apart_on && !flags && (pipe = bring(path, subgroup, code, cpi, hit))) return pipe;
+#endif
+        hit = false;
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = code.size();
+        smi.pCode = reinterpret_cast<const uint32_t*>(code.data());
+        check(CreateShaderModule(dev, &smi, nullptr, &cpi.stage.module), "vkCreateShaderModule");
+        const VkResult r = CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
+        DestroyShaderModule(dev, cpi.stage.module, nullptr);
+        check(r, ("vkCreateComputePipelines " + text(path)).c_str());
+        return pipe;
+    }
+    // a unused array element gets a used one's view: every element of a binding the kernel indexes has to be valid
+    void write_set() {
+        fresh = false, set_bound = false;
+        seti = (seti + 1) % kSets;
+        VkWriteDescriptorSet w[2];
+        uint32_t n = 0;
+        for (int o = 0; o < 2; ++o) {
+            VkDescriptorImageInfo* a = o ? vout : vin;
+            const uint32_t c = o ? kViewOut : kViewIn;
+            const auto* v = std::find_if(a, a + c, [](auto& x) { return x.imageView != VK_NULL_HANDLE; });
+            if (v == a + c) continue;
+            const VkDescriptorImageInfo any = *v;
+            for (uint32_t i = 0; i < c; ++i)
+                if (!a[i].imageView) a[i] = any;
+            w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w[n].dstSet = sets[seti], w[n].dstBinding = uint32_t(o), w[n].descriptorCount = c;
+            w[n].descriptorType = o ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, w[n].pImageInfo = a, ++n;
+        }
+        UpdateDescriptorSets(dev, n, w, 0, nullptr);
+    }
     static void layout_ok(const Img& t) {
         const auto lay = VkImageLayout(t.state);
         if (!t.res || lay == VK_IMAGE_LAYOUT_UNDEFINED || lay == VK_IMAGE_LAYOUT_PREINITIALIZED)
@@ -417,12 +641,17 @@ struct VkHostGpu::Impl {
 VkHostGpu::VkHostGpu() : p_(std::make_unique<Impl>()) {}
 
 VkHostGpu::~VkHostGpu() {
+    p_->warm.clear();
     if (p_->dev) {
+        for (auto& x : p_->made) p_->DestroyPipeline(p_->dev, x.second.first, nullptr);
         // the host destroys a context only when its recordings are done (OfgDestroy waits, OfgDestroyNow is told so)
         for (auto& g : p_->grave) g.second();
         for (auto& x : p_->pend) p_->kill(x.src);
         if (p_->qp) p_->DestroyQueryPool(p_->dev, p_->qp, nullptr);
         if (p_->layout) p_->DestroyPipelineLayout(p_->dev, p_->layout, nullptr);
+        if (p_->vlayout) p_->DestroyPipelineLayout(p_->dev, p_->vlayout, nullptr);
+        if (p_->vpool) p_->DestroyDescriptorPool(p_->dev, p_->vpool, nullptr);
+        if (p_->vset) p_->DestroyDescriptorSetLayout(p_->dev, p_->vset, nullptr);
     }
 #ifdef _WIN32
     if (p_->vi) p_->vi->Release();   // last: it keeps vkd3d-proton's device (and its VkDevice) alive
@@ -433,6 +662,8 @@ VkHostGpu::~VkHostGpu() {
 // no D3DKMT: the vendor and name are the Vulkan device's (d3d12.cpp on Windows)
 RealAdapterInfo query_real_adapter_info(const uint8_t*) { return {}; }
 bool VkHostGpu::is_vkd3d(ID3D12Device*) { return false; }
+bool VkHostGpu::viewable(const Img&, uint32_t, uint32_t) { return false; }
+static VkFormat vk_view_format(uint32_t) { return VK_FORMAT_UNDEFINED; }
 bool VkHostGpu::init_vkd3d(ID3D12Device*, std::string& err, std::string&) {
     err = "vkd3d-proton interop: Windows build only";
     return false;
@@ -493,7 +724,31 @@ bool VkHostGpu::init_vkd3d(ID3D12Device* d3d, std::string& err, std::string& not
         return false;
     }
     name = props.deviceName;
+    m.feats = views_on(f2->features);
     return init(vk_inst(nullptr, nullptr), phys, dev, nullptr, err);
+}
+
+// the formats of OfgContext::view_fmt
+static VkFormat vk_view_format(uint32_t dxgi) {
+    switch (dxgi) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    case DXGI_FORMAT_R16G16_FLOAT: return VK_FORMAT_R16G16_SFLOAT;
+    case DXGI_FORMAT_R16_FLOAT: return VK_FORMAT_R16_SFLOAT;
+    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: return VK_FORMAT_R32_SFLOAT;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+// the image's own format, the float one of an R32 typeless texture (vkd3d-proton makes it as UINT and lets the float view), a
+// depth image as itself
+bool VkHostGpu::viewable(const Img& t, uint32_t raw, uint32_t dxgi) {
+    const VkFormat f = vk_view_format(dxgi), made = VkFormat(t.format);
+    return f != VK_FORMAT_UNDEFINED && (made == f || (f == VK_FORMAT_R32_SFLOAT && (made == VK_FORMAT_D32_SFLOAT || made == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                                                                                 raw == DXGI_FORMAT_R32_TYPELESS)));
 }
 
 Img VkHostGpu::d3d12_image(void* resource, uint32_t state) const {
@@ -521,7 +776,7 @@ bool VkHostGpu::init(const VkInst& vi, void* phys, void* dev, void* gdpa, std::s
         m.vi_fns = vi;
         m.phys = static_cast<VkPhysicalDevice>(phys);
         m.dev = static_cast<VkDevice>(dev);
-        auto get = gdpa ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gdpa) : vi.GetDeviceProcAddr;
+        const auto get = m.get = gdpa ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gdpa) : vi.GetDeviceProcAddr;
 #define OFG_VK_LOAD(n)                                                                                \
     if (!(m.n = reinterpret_cast<PFN_vk##n>(get(m.dev, "vk" #n))))                                    \
         throw std::runtime_error("no vk" #n " on the game's device");
@@ -530,6 +785,7 @@ bool VkHostGpu::init(const VkInst& vi, void* phys, void* dev, void* gdpa, std::s
             std::lock_guard<std::mutex> l(g_exec_m);
             if (g_exec.count(dev))
                 m.ir = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(get(m.dev, "vkGetPipelineExecutableInternalRepresentationsKHR"));
+            m.feats |= g_views.count(dev) != 0;
         }
         vi.GetPhysicalDeviceMemoryProperties(m.phys, &m.memp);
         VkPhysicalDeviceProperties props{};
@@ -555,6 +811,122 @@ bool VkHostGpu::init(const VkInst& vi, void* phys, void* dev, void* gdpa, std::s
     }
 }
 
+const std::string& VkHostGpu::apart_error() const { return p_->apart_err; }
+
+void VkHostGpu::compile_done() {
+#ifdef _WIN32
+    p_->apart_on = false, p_->apart.reset();
+#endif
+}
+
+bool VkHostGpu::compile_apart(const uint8_t* luid, const std::wstring& cache, std::string& err) {
+#ifdef _WIN32
+    Impl& m = *p_;
+    try {
+        {
+            std::lock_guard<std::mutex> l(g_exec_m);
+            if (!g_bin.count(m.dev)) throw std::runtime_error("no VK_KHR_pipeline_binary on the game's device");
+        }
+        m.bin_create = reinterpret_cast<PFN_vkCreatePipelineBinariesKHR>(m.get(m.dev, "vkCreatePipelineBinariesKHR"));
+        m.bin_destroy = reinterpret_cast<PFN_vkDestroyPipelineBinaryKHR>(m.get(m.dev, "vkDestroyPipelineBinaryKHR"));
+        const auto key = reinterpret_cast<PFN_vkGetPipelineKeyKHR>(m.get(m.dev, "vkGetPipelineKeyKHR"));
+        if (!m.bin_create || !m.bin_destroy || !key) throw std::runtime_error("no VK_KHR_pipeline_binary functions");
+        VkPipelineBinaryKeyKHR k{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+        check(key(m.dev, nullptr, &k), "vkGetPipelineKeyKHR");
+        m.apart_key.assign(k.key, k.key + std::min<uint32_t>(k.keySize, sizeof k.key));
+        memcpy(m.apart_luid, luid, 8);
+        char id[24];
+        snprintf(id, sizeof id, "bin-%016llx", static_cast<unsigned long long>(fnv(m.apart_key.data(), m.apart_key.size())));
+        if (!cache.empty()) m.apart_cache = std::filesystem::path(cache) / id;
+        m.apart_thread = std::this_thread::get_id(), m.apart_on = true;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+#else
+    (void)luid, (void)cache;
+    err = "Windows build only";
+    return false;
+#endif
+}
+
+std::string VkHostGpu::init_views() {
+    Impl& m = *p_;
+    if (!m.feats) return "the device was made without shaderStorageImageWriteWithoutFormat / image array indexing";
+    const VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kViewIn, VK_SHADER_STAGE_COMPUTE_BIT},
+                                               {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kViewOut, VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 2, li.pBindings = b;
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, m.push_max};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1, pl.pSetLayouts = &m.vset, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &pcr;
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, m.kSets * kViewIn}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, m.kSets * kViewOut}};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = m.kSets, pi.poolSizeCount = 2, pi.pPoolSizes = ps;
+    if (m.CreateDescriptorSetLayout(m.dev, &li, nullptr, &m.vset) != VK_SUCCESS || m.CreatePipelineLayout(m.dev, &pl, nullptr, &m.vlayout) != VK_SUCCESS ||
+        m.CreateDescriptorPool(m.dev, &pi, nullptr, &m.vpool) != VK_SUCCESS)
+        return "no descriptor pool";
+    const std::vector<VkDescriptorSetLayout> ls(m.kSets, m.vset);
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = m.vpool, ai.descriptorSetCount = m.kSets, ai.pSetLayouts = ls.data();
+    m.sets.resize(m.kSets);
+    return m.AllocateDescriptorSets(m.dev, &ai, m.sets.data()) == VK_SUCCESS ? "" : "no descriptor sets";
+}
+
+// a view of the recording, never kept: the game may destroy the image and get its handle again for another
+void VkHostGpu::view(const Img& t, uint32_t i, uint32_t fmt, bool out) {
+    Impl& m = *p_;
+    Impl::layout_ok(t);
+    const VkImageAspectFlags all = aspects(VkFormat(t.format));
+    const bool depth = all & VK_IMAGE_ASPECT_DEPTH_BIT;
+    VkImageViewUsageCreateInfo ui{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    ui.usage = out ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &ui};
+    vc.image = VkImage(t.res);
+    vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vc.format = depth || !m.vi ? VkFormat(t.format) : vk_view_format(fmt);
+    vc.subresourceRange = {depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : all, 0, 1, 0, 1};
+    const auto lay = VkImageLayout(t.state);
+    const bool keep = lay == VK_IMAGE_LAYOUT_GENERAL ||
+                      (!out && (lay == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || lay == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL ||
+                                (depth && (lay == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL || lay == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+                                           lay == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL))));
+    VkDescriptorImageInfo ii{VK_NULL_HANDLE, VK_NULL_HANDLE, keep ? lay : out ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    check(m.CreateImageView(m.dev, &vc, nullptr, &ii.imageView), "vkCreateImageView");
+    m.bury([&m, v = ii.imageView] { m.DestroyImageView(m.dev, v, nullptr); });
+    (out ? m.vout : m.vin)[i] = ii, m.fresh = m.sync = true;
+    if (keep || std::any_of(m.back.begin(), m.back.end(), [&](auto& x) { return x.image == vc.image; })) return;
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, b.dstAccessMask = out ? VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = lay, b.newLayout = ii.imageLayout;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = vc.image, b.subresourceRange = {all, 0, 1, 0, 1};
+    m.pre.push_back(b);
+    b.srcAccessMask = out ? VK_ACCESS_SHADER_WRITE_BIT : 0, b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    std::swap(b.oldLayout, b.newLayout);
+    m.back.push_back(b);
+}
+void VkHostGpu::view_in(const Img& t, uint32_t i, uint32_t fmt) { view(t, i, fmt, false); }
+void VkHostGpu::view_out(const Img& t, uint32_t i, uint32_t fmt) { view(t, i, fmt, true); }
+
+void VkHostGpu::views_done() {
+    Impl& m = *p_;
+    for (auto& p : m.pre) std::erase_if(m.back, [&](auto& x) { return x.image == p.image; });   // no dispatch took them (a throw)
+    m.pre.clear(), m.sync = false;
+    const bool out = m.vout[0].imageView != VK_NULL_HANDLE;
+    if (m.cb && (out || !m.back.empty())) {
+        // what was stored through the views to whoever comes next; the images to their own layouts
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        m.CmdPipelineBarrier(m.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr,
+                             uint32_t(m.back.size()), m.back.data());
+        m.dirty = false;
+    }
+    m.back.clear(), m.fresh = false;
+    std::fill(std::begin(m.vin), std::end(m.vin), VkDescriptorImageInfo{}), std::fill(std::begin(m.vout), std::end(m.vout), VkDescriptorImageInfo{});
+}
+
 void VkHostGpu::bind(void* cl, uint32_t slot) {
     Impl& m = *p_;
     ++m.binds;
@@ -566,7 +938,7 @@ void VkHostGpu::bind(void* cl, uint32_t slot) {
     slot_ = slot % kSlots;
     nquery_ = 0;
     lab_[slot_].clear();
-    m.bound = nullptr;
+    m.bound = nullptr, m.set_bound = false;
     // the game's writes and our last frame's, before anything here reads or writes
     m.full_barrier();
     if (!m.pend.empty()) {
@@ -588,6 +960,7 @@ void VkHostGpu::bind(void* cl, uint32_t slot) {
 }
 
 void VkHostGpu::unbind() {
+    views_done();
     p_->interop_end();
     p_->list = nullptr;
     p_->cb = VK_NULL_HANDLE;
@@ -640,32 +1013,55 @@ void VkHostGpu::upload(const Buffer& b, const void* src, uint64_t size, uint64_t
 
 void VkHostGpu::download(const Buffer&, void*, uint64_t, uint64_t) { throw std::runtime_error("download: not on the Vulkan host"); }
 
+void VkHostGpu::precompile(std::vector<std::filesystem::path> spvs) {
+    std::error_code ec;
+#ifdef _WIN32
+    Impl& m = *p_;
+    if (m.apart_on)   // our device first, here, when a kernel will need it
+        try {
+            if (std::any_of(spvs.begin(), spvs.end(), [&](auto& s) { return !std::filesystem::exists(m.cache_file(s, 0, Impl::spirv(s)), ec); })) m.own();
+        } catch (const std::exception& e) {
+            m.apart_stop(e);
+        }
+#endif
+    std::sort(spvs.begin(), spvs.end(), [&](const auto& a, const auto& b) { return std::filesystem::file_size(a, ec) > std::filesystem::file_size(b, ec); });
+    auto todo = std::make_shared<const std::vector<std::filesystem::path>>(std::move(spvs));
+    auto next = std::make_shared<std::atomic<size_t>>(0);
+    for (int t = 0; t < 4; ++t)
+        p_->warm.emplace_back([m = p_.get(), todo, next](std::stop_token stop) {
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+            for (size_t i; !stop.stop_requested() && (i = (*next)++) < todo->size();)
+                try {
+                    bool hit = false;
+                    const VkPipeline pipe = m->pipeline((*todo)[i], 0, 0, hit);
+                    std::lock_guard l(m->made_m);
+                    m->made[(*todo)[i]] = {pipe, hit};
+                } catch (...) {   // load() meets it again and tells
+                }
+        });
+}
+
+void VkHostGpu::precompiled() {
+    for (auto& t : p_->warm) t.join();
+    p_->warm.clear();
+}
+
 Kernel VkHostGpu::load(const std::filesystem::path& path, uint32_t subgroup) {
     Impl& m = *p_;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + text(path));
-    std::vector<char> code((std::istreambuf_iterator<char>(f)), {});
-    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smi.codeSize = code.size();
-    smi.pCode = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule mod = VK_NULL_HANDLE;
-    check(m.CreateShaderModule(m.dev, &smi, nullptr, &mod), "vkCreateShaderModule");
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-    rss.requiredSubgroupSize = subgroup;
-    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, subgroup ? &rss : nullptr};
-    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpi.stage.module = mod;
-    cpi.stage.pName = "main";
-    if (subgroup) cpi.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-    cpi.layout = m.layout;
-    // the first kernel tells the GPU generation: EF_AMDGPU_MACH of the driver's ELF (as D3dGpu::load)
-    const bool probe = !mach_ && m.ir;
-    if (probe) cpi.flags = VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    Kernel k;
+    k.name = path.stem().string();
+    k.views = k.name.ends_with("_v");
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = m.CreateComputePipelines(m.dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe);
-    m.DestroyShaderModule(m.dev, mod, nullptr);
-    check(r, ("vkCreateComputePipelines " + text(path)).c_str());
+    bool hit = false;
+    {
+        std::lock_guard l(m.made_m);
+        if (auto n = m.made.extract(path)) std::tie(pipe, hit) = n.mapped();
+    }
+    // the first kernel tells the GPU generation: EF_AMDGPU_MACH of the driver's ELF (as D3dGpu::load)
+    const bool probe = !pipe && !mach_ && m.ir;
+    if (!pipe) pipe = m.pipeline(path, subgroup, probe ? VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR : 0, hit);
     if (probe) {
         VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
         ei.pipeline = pipe;
@@ -684,10 +1080,8 @@ Kernel VkHostGpu::load(const std::filesystem::path& path, uint32_t subgroup) {
         }
     }
     if (!mach_ && (mach_ = mach_of_device(m.vi_fns, m.phys)) != 0) mach_named_ = true;
-    ++misses_;
-    Kernel k;
+    ++(hit ? hits_ : misses_);
     k.pso = pipe;
-    k.name = path.stem().string();
     return k;
 }
 
@@ -700,9 +1094,19 @@ void VkHostGpu::dispatch(const Kernel& k, const void* push, uint32_t push_size, 
     Impl& m = *p_;
     if (!m.cb) throw std::runtime_error("VkHostGpu: recording outside bind()");
     if (push_size > m.push_max) throw std::runtime_error("push constants past the device's limit");
+    if (m.sync) {   // the views' images, with the barrier below
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        m.CmdPipelineBarrier(m.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                             uint32_t(m.pre.size()), m.pre.data());
+        m.pre.clear(), m.sync = m.dirty = false;
+    }
     if (m.dirty) barrier();   // every dispatch sees the previous ones (the chain is a strict sequence)
     if (m.bound != &k) m.CmdBindPipeline(m.cb, VK_PIPELINE_BIND_POINT_COMPUTE, VkPipeline(k.pso)), m.bound = &k;
-    if (push_size) m.CmdPushConstants(m.cb, m.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (push_size + 3) & ~3u, push);
+    if (k.views && m.fresh) m.write_set();
+    if (k.views && !m.set_bound)
+        m.CmdBindDescriptorSets(m.cb, VK_PIPELINE_BIND_POINT_COMPUTE, m.vlayout, 0, 1, &m.sets[m.seti], 0, nullptr), m.set_bound = true;
+    if (push_size) m.CmdPushConstants(m.cb, k.views ? m.vlayout : m.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (push_size + 3) & ~3u, push);
     if (gx && gy && gz) m.CmdDispatch(m.cb, gx, gy, gz);
     m.dirty = true;
     if (prof_) stamp(k.name.c_str());
@@ -753,6 +1157,22 @@ void VkHostGpu::copy_buffer_to_texture(const Buffer& src, uint32_t pitch, const 
     m.image(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
     m.full_barrier();
     if (prof_) stamp("copy_b2t");
+}
+
+void VkHostGpu::copy_texture(const Img& a, const Img& b, uint32_t w, uint32_t h) {
+    Impl& m = *p_;
+    if (!m.cb) throw std::runtime_error("VkHostGpu: recording outside bind()");
+    Impl::layout_ok(a), Impl::layout_ok(b);
+    const auto S = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, D = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, G = VK_IMAGE_LAYOUT_GENERAL;
+    m.full_barrier();
+    m.image(a, S, false), m.image(b, D, false);
+    VkImageCopy r{};
+    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {w, h, 1};
+    m.CmdCopyImage(m.cb, VkImage(a.res), VkImageLayout(a.state) == G ? G : S, VkImage(b.res), VkImageLayout(b.state) == G ? G : D, 1, &r);
+    m.image(a, S, true), m.image(b, D, true);
+    m.full_barrier();
+    if (prof_) stamp("copy_t2t");
 }
 
 }  // namespace ofg

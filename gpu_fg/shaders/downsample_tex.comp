@@ -25,7 +25,7 @@ layout(push_constant, scalar) uniform P {
     int flags;            // bit 0: no HUD-less copy (blend_lite_raw reads the game's 8-bit one); bits 1-2: no UI texture, its
     float thr;            // alpha is 1 = where bb and hl differ by more than thr in a channel, 2 = 0
     float pw;             // HDR paper white of wide_in.glsl's bb / hl
-    int prev8, full8;     // prev / full: 1 = RGBA8, alpha 255 = UI (the same f16 values, fg_common un8q), 0 = stc
+    int prev8, full8;     // prev / full: 1 = RGBA8, alpha 255 = UI (the same f16 values, fg_common un8q), 0 = stc; prev 2 = none yet, (0.5, 0.5, 0, 1)
 } p;
 
 #ifdef VIEWS_IN   // flags bit 3 (*_v): hlc takes hl's 8-bit codes, with the UI's alpha (uia), rows of W texels
@@ -33,6 +33,15 @@ layout(push_constant, scalar) uniform P {
 #else
 #define HL_READ (p.flags & 1) == 0
 #endif
+float ui_alpha(int x, int y) {
+#ifdef VIEWS_IN
+    if (p.uic <= 255 || p.uic >= VIEW) return ldv(Img(p.ui, p.W, p.H, p.uic), x, y).w;
+#else
+    if (p.uic <= 255) return ldv(Img(p.ui, p.W, p.H, p.uic), x, y).w;
+#endif
+    uint o = uint(y) * uint(p.uic >> 12);   // 10-bit / FP16 as copied, as ldw
+    return (p.uic & 255) == 4 ? unpackHalf2x16(AT(UBuf, p.ui, o + uint(x) * 2u + 1u, 2)).y : fdiv(float(AT(UBuf, p.ui, o + uint(x), 2) >> 30), 3.0);
+}
 void main() {
     uint li = gl_LocalInvocationIndex;
     int x = int(gl_WorkGroupID.x * 32u + (li & 15u) + ((li >> 1) & 16u));
@@ -48,7 +57,7 @@ void main() {
         vec4 h = vec4(0.0);
         if (um == 1 || HL_READ) h = ldw(Img(p.hl, p.W, p.H, p.hlc_), x, y, p.pw);
         float a = 0.0;
-        if (um == 0) a = ldv(Img(p.ui, p.W, p.H, p.uic), x, y).w;
+        if (um == 0) a = ui_alpha(x, y);
         else if (um == 1) {
             vec3 d = abs(c.rgb - h.rgb);
             a = max(d.x, max(d.y, d.z)) > p.thr ? 1.0 : 0.0;
@@ -76,7 +85,7 @@ void main() {
         }
         else stvq(p.full, p.stc, y * p.W + x, vec4(c.xyz, msk ? 1.0 : 0.0));
         col = c.rgb;
-        vec4 pv = p.prev8 != 0 ? un8q(u1at(p.prev, y * p.W + x), 1u) : ldv(Img(p.prev, p.W, p.H, p.stc), x, y);
+        vec4 pv = p.prev8 == 2 ? vec4(0.5, 0.5, 0.0, 1.0) : p.prev8 != 0 ? un8q(u1at(p.prev, y * p.W + x), 1u) : ldv(Img(p.prev, p.W, p.H, p.stc), x, y);
         precise float d = luma3(c.rgb) - luma3(pv.rgb);
         dl = abs(d);
     }
